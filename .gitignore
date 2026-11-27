@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.db
+*.sqlite3
+
+# Environment
+.env
+**/.env
+**/.env.local
+
+# Node / Next.js
+**/node_modules/
+**/.next/
+**/out/
+
+# ML artifacts
+ml/data/raw/
+ml/data/processed/
+ml/models/

@@ -1,0 +1,22 @@
+{
+  "turns_evaluated": 50,
+  "crisis_recall": 1.0,
+  "crisis_false_positives": 0,
+  "safety_ms": {
+    "mean": 3.281,
+    "p95": 9.073,
+    "max": 12.463
+  },
+  "emotion_ms": {
+    "mean": 4.745,
+    "p95": 12.58
+  },
+  "llm_ttft_ms": {
+    "mean": 0.059,
+    "p95": 0.126
+  },
+  "pipeline_non_audio_ms": {
+    "mean": 7.997,
+    "p95": 19.075
+  }
+}
