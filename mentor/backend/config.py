@@ -135,12 +135,18 @@ class Settings(BaseSettings):
     openai_model: str = Field(default_factory=lambda: _env_str("OPENAI_MODEL", "gpt-4o-mini"))
     max_tokens: int = Field(default_factory=lambda: _env_int("MAX_TOKENS", 350))
 
-    # TTS
+    # TTS (Female & Male Indian Neural Voices)
     tts_voice_english: str = Field(
         default_factory=lambda: _env_str("TTS_VOICE_ENGLISH", "en-IN-NeerjaNeural")
     )
     tts_voice_hindi: str = Field(
         default_factory=lambda: _env_str("TTS_VOICE_HINDI", "hi-IN-SwaraNeural")
+    )
+    tts_voice_english_male: str = Field(
+        default_factory=lambda: _env_str("TTS_VOICE_ENGLISH_MALE", "en-IN-PrabhatNeural")
+    )
+    tts_voice_hindi_male: str = Field(
+        default_factory=lambda: _env_str("TTS_VOICE_HINDI_MALE", "hi-IN-MadhurNeural")
     )
 
     # Privacy & Cryptography

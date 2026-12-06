@@ -409,11 +409,20 @@
         <button class="pill-btn active" id="langEn" onclick="setLanguage('en')">EN</button>
         <button class="pill-btn" id="langHi" onclick="setLanguage('hi')">HI / Hinglish</button>
       </div>
+      <div class="pill-group" role="group" aria-label="Voice Persona">
+        <button class="pill-btn active" id="voiceFemale" onclick="setVoiceGender('female')">She</button>
+        <button class="pill-btn" id="voiceMale" onclick="setVoiceGender('male')">He</button>
+      </div>
+      <div class="pill-group" role="group" aria-label="Chat Mode">
+        <button class="pill-btn active" id="modeFree" onclick="setChatMode('free_talk')">Free Talk</button>
+        <button class="pill-btn" id="modeSupport" onclick="setChatMode('support')">Care</button>
+      </div>
       <button class="chip-btn on" id="autoLoopBtn" onclick="toggleAutoLoop()">Auto-Loop: ON</button>
       <button class="chip-btn" id="sttModeBtn" onclick="cycleSttMode()">Hear: Auto</button>
       <button class="chip-btn" onclick="openModal('autoModal')">Automate</button>
-      <button class="chip-btn" onclick="openMobileModal()">Mobile QR</button>
+      <button class="chip-btn" onclick="openMobileModal()">Share / QR</button>
       <button class="chip-btn" onclick="openModal('setupModal')">AI Setup</button>
+      <button class="chip-btn" onclick="clearChatView()">Clear</button>
     </div>
   </header>
 
@@ -544,6 +553,8 @@
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 
     let language = 'en';
+    let voiceGender = 'female'; // 'female' (She) | 'male' (He)
+    let chatMode = 'free_talk'; // 'free_talk' | 'support'
     let autoLoop = true;
     let sttMode = 'auto'; // 'auto' | 'browser' | 'wav'
     let serverSttReady = false;
@@ -703,20 +714,44 @@
       }
     }
 
+    function setVoiceGender(gender) {
+      voiceGender = gender;
+      document.getElementById('voiceFemale').classList.toggle('active', gender === 'female');
+      document.getElementById('voiceMale').classList.toggle('active', gender === 'male');
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'set_persona', payload: { voice_gender: gender } }));
+      }
+    }
+
+    function setChatMode(mode) {
+      chatMode = mode;
+      document.getElementById('modeFree').classList.toggle('active', mode === 'free_talk');
+      document.getElementById('modeSupport').classList.toggle('active', mode === 'support');
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'set_persona', payload: { chat_mode: mode } }));
+      }
+    }
+
+    function clearChatView() {
+      transcriptBox.innerHTML = '';
+      interimCaption.textContent = '';
+      latencyBar.classList.remove('visible');
+    }
+
     async function ensureSession() {
       if (sessionId && ws && ws.readyState === WebSocket.OPEN) return;
       feedbackCard.classList.remove('visible');
       const res = await fetch('/api/session/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language }),
+        body: JSON.stringify({ language, voice_gender: voiceGender, chat_mode: chatMode }),
       });
       const data = await res.json();
       sessionId = data.session_id;
       endBtn.style.display = 'inline-block';
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws/${sessionId}?language=${language}`);
+      ws = new WebSocket(`${proto}//${location.host}/ws/${sessionId}?language=${language}&voice_gender=${voiceGender}&chat_mode=${chatMode}`);
       ws.binaryType = 'arraybuffer';
 
       await new Promise((resolve, reject) => {
@@ -800,9 +835,17 @@
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = language === 'hi' ? 'hi-IN' : 'en-IN';
         utter.rate = 1.02;
+        utter.pitch = voiceGender === 'male' ? 0.92 : 1.06;
         const voices = window.speechSynthesis.getVoices();
-        const preferred = voices.find(v => v.lang.toLowerCase().startsWith(language === 'hi' ? 'hi' : 'en-in'))
-          || voices.find(v => v.lang.toLowerCase().startsWith(language === 'hi' ? 'hi' : 'en'));
+        const langPrefix = language === 'hi' ? 'hi' : 'en';
+        const genderHints = voiceGender === 'male'
+          ? ['prabhat', 'madhur', 'ravi', 'male', 'david', 'mark', 'daniel', 'alex']
+          : ['neerja', 'swara', 'heera', 'female', 'zira', 'samantha', 'aria', 'sara'];
+        const langVoices = voices.filter(v => v.lang.toLowerCase().startsWith(langPrefix));
+        const preferred = langVoices.find(v => genderHints.some(h => v.name.toLowerCase().includes(h)))
+          || langVoices.find(v => v.lang.toLowerCase().startsWith('en-in'))
+          || langVoices[0]
+          || voices[0];
         if (preferred) utter.voice = preferred;
         utter.onstart = () => setOrbState('speaking');
         utter.onend = () => onTurnAudioComplete();

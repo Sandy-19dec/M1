@@ -47,6 +47,7 @@ from memory.session import (
 )
 from models.schemas import (
     AutomationCheckinRequest,
+    ChatMode,
     FeedbackRequest,
     FeedbackResponse,
     Language,
@@ -56,6 +57,7 @@ from models.schemas import (
     SessionStartResponse,
     SettingsUpdateRequest,
     TextTurnRequest,
+    VoiceGender,
     WSMessageType,
 )
 from pipeline.emotion import classify_emotion
@@ -112,6 +114,8 @@ async def _process_text_turn(
     language: Language,
     stt_ms: float,
     t_turn_start: float,
+    voice_gender: VoiceGender = VoiceGender.FEMALE,
+    chat_mode: ChatMode = ChatMode.FREE_TALK,
 ) -> bool:
     """Execute Safety -> Emotion -> Streaming LLM -> Pipelined TTS for one turn."""
     safety = check_safety(user_text, language=language.value)
@@ -130,7 +134,7 @@ async def _process_text_turn(
             "helplines": HELPLINES,
         })
         t_tts = time.monotonic()
-        audio_bytes = await synthesize_to_bytes(crisis_text, language)
+        audio_bytes = await synthesize_to_bytes(crisis_text, language, voice_gender)
         tts_ms = round((time.monotonic() - t_tts) * 1000, 2)
         if audio_bytes:
             await ws.send_bytes(audio_bytes)
@@ -178,6 +182,8 @@ async def _process_text_turn(
                 conversation_history=history,
                 language=language,
                 emotion=emotion,
+                voice_gender=voice_gender,
+                chat_mode=chat_mode,
             ):
                 if idx == 0:
                     timings["llm_ttft_ms"] = round((time.monotonic() - t_llm_start) * 1000, 2)
@@ -195,7 +201,7 @@ async def _process_text_turn(
                 break
             idx, sentence = item
             t_tts = time.monotonic()
-            audio_bytes = await synthesize_to_bytes(sentence, language)
+            audio_bytes = await synthesize_to_bytes(sentence, language, voice_gender)
             synth_ms = round((time.monotonic() - t_tts) * 1000, 2)
             if idx == 0:
                 timings["tts_first_ms"] = synth_ms
@@ -226,6 +232,13 @@ async def _process_text_turn(
 
 
 def _get_mobile_url(request: Request) -> str:
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    # If running on a public cloud / tunnel domain, share that public URL directly!
+    if host and not host.startswith("localhost") and not host.startswith("127.0.0.1"):
+        if host.endswith(":8000") or host.endswith(":8443") or "." in host.split(":")[0]:
+            if proto == "https" or any(d in host for d in ("onrender.com", "hf.space", "koyeb.app", "railway.app", "lhr.life", "trycloudflare.com")):
+                return f"https://{host.split(':')[0]}" if not host.endswith(":8443") else f"https://{host}"
     lan_ip = get_lan_ip()
     has_tls = (_CERTS_DIR / "mentor-cert.pem").is_file() and (_CERTS_DIR / "mentor-key.pem").is_file()
     if has_tls:
@@ -411,12 +424,16 @@ async def session_start(req: SessionStartRequest) -> SessionStartResponse:
         session_id,
         anon_session_hash=anon_hash,
         language=req.language.value,
+        voice_gender=req.voice_gender.value,
+        chat_mode=req.chat_mode.value,
         turn_count=0,
     )
     return SessionStartResponse(
         session_id=session_id,
         anon_session_hash=anon_hash,
         language=req.language,
+        voice_gender=req.voice_gender,
+        chat_mode=req.chat_mode,
     )
 
 
@@ -471,7 +488,14 @@ async def rest_text_turn(req: TextTurnRequest) -> dict:
     parts: list[str] = []
     t_llm = time.monotonic()
     ttft_ms = 0.0
-    async for sentence in stream_response(clean_text, history, req.language, emotion):
+    async for sentence in stream_response(
+        clean_text,
+        history,
+        req.language,
+        emotion,
+        voice_gender=req.voice_gender,
+        chat_mode=req.chat_mode,
+    ):
         if not parts:
             ttft_ms = round((time.monotonic() - t_llm) * 1000, 2)
         parts.append(sentence)
@@ -501,9 +525,17 @@ async def analytics_summary() -> dict:
 # ---------------------------------------------------------------------------
 
 @app.websocket("/ws/{session_id}")
-async def voice_websocket(websocket: WebSocket, session_id: str, language: str = "en") -> None:
+async def voice_websocket(
+    websocket: WebSocket,
+    session_id: str,
+    language: str = "en",
+    voice_gender: str = "female",
+    chat_mode: str = "free_talk",
+) -> None:
     await websocket.accept()
     lang = Language.HI if language == "hi" else Language.EN
+    gender = VoiceGender.MALE if voice_gender == "male" else VoiceGender.FEMALE
+    mode = ChatMode.SUPPORT if chat_mode == "support" else ChatMode.FREE_TALK
     anon_hash = hash_session_id(session_id)
     await create_session_record(anon_session_hash=anon_hash, language=lang.value)
 
@@ -553,6 +585,14 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
                 await set_meta(session_id, language=lang.value)
                 continue
 
+            if msg_type == WSMessageType.SET_PERSONA.value:
+                if "voice_gender" in payload:
+                    gender = VoiceGender.MALE if payload["voice_gender"] == "male" else VoiceGender.FEMALE
+                if "chat_mode" in payload:
+                    mode = ChatMode.SUPPORT if payload["chat_mode"] == "support" else ChatMode.FREE_TALK
+                await set_meta(session_id, voice_gender=gender.value, chat_mode=mode.value)
+                continue
+
             if msg_type == WSMessageType.SESSION_END.value:
                 await _finalize()
                 await _send_json(websocket, WSMessageType.FEEDBACK_PROMPT, {"session_id": session_id})
@@ -578,6 +618,8 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
                     language=lang,
                     stt_ms=float(payload.get("stt_ms", 0.0)),
                     t_turn_start=t_turn,
+                    voice_gender=gender,
+                    chat_mode=mode,
                 )
                 continue
 
@@ -612,6 +654,8 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
                     language=lang,
                     stt_ms=stt_result.duration_ms,
                     t_turn_start=t_turn,
+                    voice_gender=gender,
+                    chat_mode=mode,
                 )
 
     except WebSocketDisconnect:

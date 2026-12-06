@@ -38,6 +38,8 @@ const GUIDED_ROUTINES = [
 
 export default function MentorPage() {
   const [language, setLanguage] = useState<Language>('en')
+  const [voiceGender, setVoiceGender] = useState<'female' | 'male'>('female')
+  const [chatMode, setChatMode] = useState<'free_talk' | 'support'>('free_talk')
   const [autoLoop, setAutoLoop] = useState(true)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [showFeedback, setShowFeedback] = useState(false)
@@ -86,11 +88,11 @@ export default function MentorPage() {
   const ensureSessionConnected = useCallback(async (): Promise<string> => {
     if (sessionId && ws.isConnected) return sessionId
     setShowFeedback(false)
-    const session = await startSession(language)
+    const session = await startSession(language, voiceGender, chatMode)
     setSessionId(session.session_id)
-    await ws.connect(buildWsUrl(session.session_id, language))
+    await ws.connect(buildWsUrl(session.session_id, language, voiceGender, chatMode))
     return session.session_id
-  }, [sessionId, language, ws])
+  }, [sessionId, language, voiceGender, chatMode, ws])
 
   const handleOrbClick = useCallback(async () => {
     await ensureSessionConnected()
@@ -186,6 +188,44 @@ export default function MentorPage() {
                 }`}
               >
                 {lang === 'en' ? 'EN' : 'HI / Hinglish'}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1 bg-mentor-surface border border-mentor-border rounded-xl p-1">
+            {(['female', 'male'] as const).map((g) => (
+              <button
+                key={g}
+                onClick={() => {
+                  setVoiceGender(g)
+                  if (ws.isConnected) ws.setPersona(g, chatMode)
+                }}
+                className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
+                  voiceGender === g
+                    ? 'bg-mentor-accent text-white'
+                    : 'text-mentor-muted hover:text-mentor-text'
+                }`}
+              >
+                {g === 'female' ? 'She' : 'He'}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1 bg-mentor-surface border border-mentor-border rounded-xl p-1">
+            {(['free_talk', 'support'] as const).map((m) => (
+              <button
+                key={m}
+                onClick={() => {
+                  setChatMode(m)
+                  if (ws.isConnected) ws.setPersona(voiceGender, m)
+                }}
+                className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
+                  chatMode === m
+                    ? 'bg-mentor-accent text-white'
+                    : 'text-mentor-muted hover:text-mentor-text'
+                }`}
+              >
+                {m === 'free_talk' ? 'Free Talk' : 'Care'}
               </button>
             ))}
           </div>

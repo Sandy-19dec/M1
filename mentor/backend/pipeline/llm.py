@@ -1,12 +1,13 @@
 """
-Mentor — Empathetic Reasoning Engine (LLM).
+Mentor — Bilingual Conversational & Empathetic Reasoning Engine (LLM).
 
-Provider priority (auto-falls back cleanly if any model fails):
-  1. Configured cloud LLM (Gemini 2.5 Flash / 2.0 Flash, Groq Llama 3.3, OpenAI)
-  2. Local Ollama (auto-detected on http://localhost:11434 if running)
-  3. Context-Aware Bilingual Reasoning Fallback (parses topic, intent, script,
-     and conversation history so Mentor gives directly relevant answers & coping
-     guidance even completely offline with zero API keys).
+Supports:
+  - Voice Persona: Female ('she', warm empathetic) & Male ('he', calm grounded)
+  - Conversation Mode:
+      * `free_talk`: Talk freely like a natural AI friend about anything (daily life,
+        questions, ideas, career, coding, Hindi/Hinglish/English chat, or feelings)
+      * `support`: Focused emotional reflection, grounding, and Socratic clarity
+  - Cloud / Local chain: Gemini -> Groq -> OpenAI -> Ollama -> Context-Aware Local Engine
 """
 from __future__ import annotations
 import json
@@ -17,36 +18,58 @@ from typing import AsyncGenerator
 import httpx
 
 from config import get_settings
-from models.schemas import EmotionLabel, EmotionResult, Language
+from models.schemas import ChatMode, EmotionLabel, EmotionResult, Language, VoiceGender
 from utils.logger import get_logger
 
 log = get_logger(__name__)
 
-_SYSTEM_PROMPT_TEMPLATE = """\
-You are Mentor, a warm, empathetic, non-diagnostic emotional-support companion.
-Your purpose is to genuinely understand what the user just said, answer their
-questions directly and helpfully, and gently guide them toward emotional clarity.
+_FREE_TALK_PROMPT_TEMPLATE = """\
+You are Mentor, a friendly, intelligent, natural conversational AI companion ({persona_desc}).
+You can talk freely and naturally with anyone about anything—everyday life, questions, ideas,
+study, work, relationships, humor, or emotional wellbeing—like a supportive, sharp human friend.
 
-Strict rules:
-1. NEVER diagnose psychiatric disorders, prescribe medication, or claim clinical authority.
-2. Actually respond to what the user specifically asked or shared (e.g., if they ask for
-   a breathing exercise, sleep tips, interview calming strategies, or advice on overthinking,
-   give a clear, practical, compassionate answer right away).
-3. Keep responses concise (2-4 clear sentences) so voice playback sounds natural and fast.
-4. End with ONE thoughtful, tailored follow-up question when appropriate (unless they just said thanks/bye).
-5. Match the user's language and script ({language_name}):
-   - If the user writes/speaks Hinglish (Hindi in Latin letters), reply naturally in warm Hinglish.
-   - If Devanagari Hindi, reply in natural conversational Hindi.
-   - If English, reply in warm clear English.
-6. Detected emotional context: {emotion_label} (confidence: {emotion_confidence:.0%}).
+Guidelines:
+1. Respond directly, warmly, and naturally to what the user said. Never sound robotic or evasive.
+2. Keep replies crisp and spoken-friendly (2-4 clear sentences) so voice playback feels fast and natural.
+3. Match the user's language and script ({language_name}):
+   - If Hinglish (Hindi in Latin letters), respond naturally in conversational Hinglish.
+   - If Devanagari Hindi, respond in natural conversational Hindi.
+   - If English, respond in warm, clear English.
+4. Respect emotional context ({emotion_label}, {emotion_confidence:.0%}) in your tone, and never diagnose or prescribe medication.
+"""
+
+_SUPPORT_PROMPT_TEMPLATE = """\
+You are Mentor, a warm, empathetic, non-diagnostic emotional-support companion ({persona_desc}).
+Your purpose is to help the user identify, name, and understand their feelings while giving helpful,
+practical responses to what they specifically asked.
+
+Guidelines:
+1. NEVER diagnose conditions or prescribe medication.
+2. Actually address what the user asked (e.g. breathing exercises, sleep tips, interview stress) clearly.
+3. Keep responses concise (2-4 short sentences) for natural voice conversation and end with ONE gentle follow-up question when helpful.
+4. Match the user's language and script ({language_name}) including Hinglish code-switching.
+5. Detected emotional context: {emotion_label} (confidence: {emotion_confidence:.0%}).
 """
 
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.?!।])\s+")
+_OLLAMA_CACHE: tuple[bool, float] = (False, 0.0)
 
 
-def _build_system_prompt(language: Language, emotion: EmotionResult) -> str:
+def _build_system_prompt(
+    language: Language,
+    emotion: EmotionResult,
+    voice_gender: VoiceGender = VoiceGender.FEMALE,
+    chat_mode: ChatMode = ChatMode.FREE_TALK,
+) -> str:
     lang_name = "Hindi / Hinglish" if language == Language.HI else "English"
-    return _SYSTEM_PROMPT_TEMPLATE.format(
+    persona_desc = (
+        "speaking in a warm, gentle female voice persona"
+        if voice_gender == VoiceGender.FEMALE
+        else "speaking in a calm, steady male voice persona"
+    )
+    tpl = _FREE_TALK_PROMPT_TEMPLATE if chat_mode == ChatMode.FREE_TALK else _SUPPORT_PROMPT_TEMPLATE
+    return tpl.format(
+        persona_desc=persona_desc,
         language_name=lang_name,
         emotion_label=emotion.label.value,
         emotion_confidence=emotion.confidence,
@@ -69,7 +92,6 @@ def _has_valid_openai_key() -> bool:
 
 
 async def detect_active_llm_name() -> str:
-    """Return human-readable name of the currently active reasoning brain."""
     s = get_settings()
     if s.llm_provider.lower() == "gemini" and _has_valid_gemini_key():
         return f"Gemini ({s.gemini_model})"
@@ -82,9 +104,6 @@ async def detect_active_llm_name() -> str:
     if await _is_ollama_alive():
         return f"Local Ollama ({s.ollama_model})"
     return "Local Context-Aware Engine (Offline Mode)"
-
-
-_OLLAMA_CACHE: tuple[bool, float] = (False, 0.0)
 
 
 async def _is_ollama_alive() -> bool:
@@ -118,13 +137,14 @@ async def stream_response(
     conversation_history: list[dict[str, str]],
     language: Language,
     emotion: EmotionResult,
+    voice_gender: VoiceGender = VoiceGender.FEMALE,
+    chat_mode: ChatMode = ChatMode.FREE_TALK,
 ) -> AsyncGenerator[str, None]:
     """Stream LLM response sentence-by-sentence across available providers."""
     s = get_settings()
-    system_prompt = _build_system_prompt(language, emotion)
+    system_prompt = _build_system_prompt(language, emotion, voice_gender, chat_mode)
     provider = s.llm_provider.lower()
 
-    providers_to_try: list[str] = []
     if provider == "gemini":
         providers_to_try = ["gemini", "groq", "openai", "ollama"]
     elif provider == "groq":
@@ -152,8 +172,7 @@ async def stream_response(
                 yield snt
             return
 
-    # Guaranteed smart local fallback when offline / no API key configured
-    for sentence in _smart_local_responder(user_text, conversation_history, language, emotion):
+    for sentence in _smart_local_responder(user_text, conversation_history, language, emotion, voice_gender, chat_mode):
         yield sentence
 
 
@@ -162,7 +181,6 @@ async def _stream_gemini_with_models(
     conversation_history: list[dict[str, str]],
     system_prompt: str,
 ) -> AsyncGenerator[str, None]:
-    """Try configured Gemini model and auto-fallback to stable Flash variants on HTTP error."""
     s = get_settings()
     candidates = []
     for m in [s.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]:
@@ -178,10 +196,7 @@ async def _stream_gemini_with_models(
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": s.max_tokens,
-            "temperature": 0.7,
-        },
+        "generationConfig": {"maxOutputTokens": s.max_tokens, "temperature": 0.75},
     }
 
     for model_name in candidates:
@@ -195,7 +210,6 @@ async def _stream_gemini_with_models(
             async with httpx.AsyncClient(timeout=20.0) as client:
                 async with client.stream("POST", url, json=payload) as resp:
                     if resp.status_code >= 400:
-                        log.warning("Gemini model failed", extra={"model": model_name, "status": resp.status_code})
                         continue
                     async for line in resp.aiter_lines():
                         if not line.startswith("data:"):
@@ -208,7 +222,6 @@ async def _stream_gemini_with_models(
                         if not cands:
                             continue
                         parts = cands[0].get("content", {}).get("parts", [])
-                        # Filter out internal thought traces (Gemini 2.5 thinking models)
                         token = "".join(p.get("text", "") for p in parts if not p.get("thought"))
                         if not token:
                             continue
@@ -247,7 +260,7 @@ async def _stream_openai_compat(
         "model": model,
         "messages": messages,
         "max_tokens": s.max_tokens,
-        "temperature": 0.7,
+        "temperature": 0.75,
         "stream": True,
     }
     buffer = ""
@@ -353,13 +366,10 @@ async def _stream_ollama(
         log.warning("Ollama stream exception", extra={"error": str(exc)})
 
 
-# ---------------------------------------------------------------------------
-# Smart Context-Aware Bilingual Fallback (Offline / Zero-Key Mode)
-# ---------------------------------------------------------------------------
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _HINGLISH_WORDS = re.compile(
     r"\b(mujhe|mera|meri|mere|bahut|bohot|kya|kaise|kaisa|kyu|kyunki|nahi|nhi|haan|ha|"
-    r"yaar|bhai|dost|padhai|kaam|neend|udaas|ghabrahat|pareshan|thak|samajh|raha|rahi|hu|hoon|hai)\b",
+    r"yaar|bhai|dost|padhai|kaam|neend|udaas|ghabrahat|pareshan|thak|samajh|raha|rahi|hu|hoon|hai|batao|karo)\b",
     re.IGNORECASE,
 )
 
@@ -377,168 +387,182 @@ def _smart_local_responder(
     conversation_history: list[dict[str, str]],
     language: Language,
     emotion: EmotionResult,
+    voice_gender: VoiceGender = VoiceGender.FEMALE,
+    chat_mode: ChatMode = ChatMode.FREE_TALK,
 ) -> list[str]:
-    """
-    Context-aware bilingual reasoning fallback when no cloud/Ollama LLM is active.
-    Inspects user topic, actionable intent, language style, and prior assistant turns.
-    """
-    lower = user_text.lower()
+    """Context-aware bilingual reasoning engine when running without cloud/Ollama keys."""
+    lower = user_text.lower().strip()
     style = _detect_reply_style(user_text, language)
     prior_assistant = " ".join(m["content"] for m in conversation_history if m.get("role") == "assistant")
+    raha = "rahi" if voice_gender == VoiceGender.FEMALE else "raha"
+    sakti = "sakti" if voice_gender == VoiceGender.FEMALE else "sakta"
 
-    # 1. Greetings & check-ins
-    if re.search(r"\b(hi|hello|hey|namaste|good morning|good evening|how are you|kaise ho)\b", lower) and len(lower.split()) <= 8:
+    # 1. Identity / Who are you / Capabilities
+    if re.search(r"\b(who are you|what is your name|your name|kaun ho|tum kaun|aap kaun|what can you do)\b", lower):
         if style == "hi_dev":
             return [
-                "नमस्ते! मैं बिल्कुल ठीक हूँ और आपकी बात सुनने के लिए यहाँ हूँ।",
-                "आज आपका मन कैसा महसूस कर रहा है, और आप किस बारे में बात करना चाहेंगे?",
+                "मैं मेंटर हूँ—आपकी द्विभाषी वॉइस एआई साथी, जो अंग्रेज़ी, हिंदी और हिंग्लिश में आपसे खुलकर बात कर सकती है।",
+                "आप मुझसे अपने दिन, पढ़ाई, काम, तनाव या किसी भी विषय पर बात कर सकते हैं—बताइए अभी किस बारे में बात करें?",
             ]
         if style == "hinglish":
             return [
-                "Hey! Main bilkul yahin hoon aur aapki baat sunne ke liye ready hoon.",
-                "Aaj aap kaisa feel kar rahe hain, aur kis cheez ke baare mein baat karna chahenge?",
+                f"Main Mentor hoon—aapki AI voice companion jo English, Hindi aur Hinglish mein aapse freely baat kar {sakti} hai.",
+                "Aap mujhse daily life, career, interviews, stress, ya kisi bhi topic par baat kar sakte hain—abhi kya chal raha hai?",
             ]
         return [
-            "Hi! I am right here with you and glad you checked in.",
-            "How is your mind feeling right now, and what is on top of your thoughts today?",
+            "I am Mentor, your bilingual AI voice companion—you can talk freely with me in English, Hindi, or Hinglish anytime.",
+            "We can chat about your day, work, interviews, ideas, or anything on your mind—what would you like to talk about?",
         ]
 
-    # 2. Breathing / panic / instant calm down request
+    # 2. Greetings / How are you
+    if re.search(r"\b(hi|hello|hey|namaste|good morning|good evening|how are you|kaise ho|kaisi ho|kya haal)\b", lower) and len(lower.split()) <= 8:
+        if style == "hi_dev":
+            return [
+                "नमस्ते! मैं बिल्कुल ठीक हूँ और आपसे बात करने के लिए तैयार हूँ।",
+                "आज आपका दिन कैसा जा रहा है?",
+            ]
+        if style == "hinglish":
+            return [
+                f"Hey! Main bilkul badhiya hoon aur aapki baat sunne ke liye ready {raha} hoon.",
+                "Aaj aapka din kaisa chal raha hai? Koi khaas baat ya bas normal chat?",
+            ]
+        return [
+            "Hey! I am doing great and happy to talk with you.",
+            "How is your day going so far—anything exciting, stressful, or just on your mind?",
+        ]
+
+    # 3. Motivation / Confidence / Advice
+    if re.search(r"\b(motivat|confidence|inspire|give up|hopeful|advice|tips|madad)\b", lower):
+        if style != "en":
+            return [
+                "Har bada kaam tabhi aasaan lagta hai jab hum usse sirf aaj ke ek chhote step mein tod dete hain, bina kal ki poori chinta kiye.",
+                "Aap pehle bhi mushkil cheezein paar kar chuke hain—abhi kis goal ya decision par aapko boost chahiye?",
+            ]
+        return [
+            "Real momentum rarely comes from feeling 100% ready—it starts the moment you shrink a huge goal into one 10-minute action you can finish today.",
+            "What is the specific challenge or goal you want to build confidence around right now?",
+        ]
+
+    # 4. Breathing / calming / panic
     if re.search(r"\b(breath|breathing|calm down|panic|relax|ground|grounding|saans|shant)\b", lower):
         if style == "hi_dev":
             return [
-                "आइए अभी 4-7-8 ब्रीदिंग एक साथ करते हैं: 4 सेकंड नाक से गहरी सांस लें, 7 सेकंड रोकें, और 8 सेकंड धीरे-धीरे मुंह से छोड़ें।",
-                "तीन बार ऐसा करने के बाद बताइए, क्या आपके कंधों और सीने में थोड़ा हल्कापन लग रहा है?",
+                "आइए अभी 4-7-8 ब्रीदिंग साथ में करते हैं: 4 सेकंड नाक से गहरी सांस लें, 7 सेकंड रोकें, और 8 सेकंड धीरे-धीरे मुंह से छोड़ें।",
+                "तीन बार ऐसा करने के बाद बताइए, क्या अब थोड़ा हल्का महसूस हो रहा है?",
             ]
         if style == "hinglish":
             return [
                 "Chaliye abhi 4-7-8 breathing karte hain: 4 seconds naak se gehri saans lein, 7 seconds hold karein, aur 8 seconds muh se dhire chhodein.",
-                "Yeh 3 baar repeat karne ke baad bataiye, ab body mein thoda halka lag raha hai?",
+                "3 baar karne ke baad bataiye, ab mind aur body mein thoda calm feel ho raha hai?",
             ]
         return [
-            "Let's do one quick cycle of 4-7-8 breathing together: inhale slowly through your nose for 4 seconds, hold for 7 seconds, and exhale gently for 8 seconds.",
-            "If your thoughts are still racing, name 3 things you can see and 2 things you can touch right now—how does your chest feel after one slow breath?",
+            "Let's do one cycle of 4-7-8 breathing together: inhale slowly for 4 seconds, hold gently for 7 seconds, and exhale softly for 8 seconds.",
+            "You can also name 3 things around you right now—how does your breathing feel after slowing down for a moment?",
         ]
 
-    # 3. Sleep / insomnia
+    # 5. Sleep / insomnia
     if re.search(r"\b(sleep|insomnia|awake|night|tired|neend|sona|raat)\b", lower):
         if style != "en":
             return [
-                "Jab dimaag overthinking mode mein hota hai, tab neend aana mushkil ho jaata hai kyunki brain problem-solving band nahi kar paata.",
-                "Aaj raat sone se pehle ek paper par apni sabse badi chinta likhkar alag rakh dein—abhi kaun si ek baat aapki neend rok rahi hai?",
+                "Jab dimaag overthinking mode mein hota hai, tab neend aana mushkil ho jaata hai kyunki brain problems solve karna band nahi kar paata.",
+                "Sone se pehle 2 minute apne thoughts note karke phone door rakhein—abhi kaun si baat aapki neend rok rahi hai?",
             ]
         return [
-            "When your nervous system stays on alert, sleep gets pushed away because your mind keeps trying to solve tomorrow tonight.",
-            "Try writing down the one unfinished thought on paper so your brain knows it can pause until morning—what thought keeps looping right now?",
+            "Sleep stays away when your nervous system thinks there is still an urgent problem to solve tonight.",
+            "Try writing down tomorrow's top two tasks so your mind can clock out—what thought keeps looping right now?",
         ]
 
-    # 4. Exams / interviews / coding / study / career
+    # 6. Exams / interviews / coding / job / career
     if re.search(r"\b(exam|exams|interview|coding|test|study|marks|grade|college|job|career|padhai|result)\b", lower):
         if style == "hi_dev":
             return [
                 "परीक्षा या इंटरव्यू से पहले दबाव महसूस होना दिखाता है कि आप अपने लक्ष्य को लेकर सच में गंभीर हैं।",
-                "पूरी तैयारी एक साथ सोचने के बजाय अभी सिर्फ अगले एक छोटे कदम पर ध्यान दें—सबसे ज़्यादा डर किस हिस्से को लेकर लग रहा है?",
+                "सारा परिणाम एक साथ सोचने के बजाय अभी सिर्फ अगले 25 मिनट के एक छोटे टॉपिक पर ध्यान दें—किस हिस्से पर सबसे ज़्यादा फोकस चाहिए?",
             ]
         if style == "hinglish":
             return [
-                "Exam ya interview ka stress aana normal hai kyunki aap apne result ko seriously lete hain, lekin sara syllabus ya outcome ek saath mat dekhiye.",
-                "Abhi sirf agle 25 minute ka ek chhota step decide karein—is waqt sabse zyada tension kis topic ya sawal ko lekar ho rahi hai?",
+                "Exam ya interview se pehle pressure hona normal hai—iska matlab hai aap apni preparation ko seriously lete hain.",
+                "Poora outcome ek saath sochne ke bajay sirf agle 25 minute ka ek clear topic uthaiye—abhi kaunsa part sabse tricky lag raha hai?",
             ]
         return [
-            "Pre-exam and interview nerves usually spike when you try to carry the entire outcome at once instead of just the next concrete step.",
-            "Break it down to the single next 20-minute block—which specific topic or moment tomorrow feels most intimidating right now?",
+            "Pre-exam and interview stress spikes when you try to carry the entire outcome at once instead of just the next 25-minute block.",
+            "Which exact topic or question tomorrow feels like the biggest hurdle right now?",
         ]
 
-    # 5. Work / office / deadlines / burnout
+    # 7. Work / office / deadlines / burnout
     if re.search(r"\b(work|office|boss|manager|deadline|workload|project|burnout|kaam)\b", lower):
         if style != "en":
             return [
-                "Lagatar deadlines aur kaam ke pressure mein rehne se dimaag thak jaata hai aur har chhoti baat bhi bhaari lagne lagti hai.",
-                "Agar aaj ke saare kaamon mein se sirf ek zaroori kaam chuna jaye aur baaki kal par rakhein, toh woh ek kaam kya hoga?",
+                "Lagatar deadlines aur kaam ke pressure se dimaag thak jaata hai aur har chhoti cheez bhi bhaari lagne lagti hai.",
+                "Agar aaj sirf ek sabse zaroori kaam khatam karke baaki kal par rakha jaye, toh woh ek kaam kya hoga?",
             ]
         return [
-            "Constant workload and tight deadlines drain your mental battery until even small tasks feel like mountains.",
-            "If you gave yourself permission to protect just one boundary or tackle only the single highest-priority task today, what would that be?",
+            "Back-to-back deadlines drain your focus until even tiny tasks feel overwhelming.",
+            "If you protected your energy and picked only the single highest-impact task to finish next, what would it be?",
         ]
 
-    # 6. Relationships / family / loneliness
+    # 8. Relationships / family / loneliness
     if re.search(r"\b(family|parents|mom|dad|friend|relationship|breakup|partner|lonely|alone|ghar|dost|akela)\b", lower):
         if style != "en":
             return [
-                "Jab apne kareebi logon se baat samajh na aaye ya doori mehsoos ho, toh andar bahut akelapan aur dard lag sakta hai.",
-                "Is rishte ya baat mein aap saamne wale se sabse zyada kya samajh ya support chahte the?",
+                "Jab apne kareebi logon se baat samajh na aaye ya doori lage, toh mann mein akelapan aur bhaaripan aana swabhavik hai.",
+                "Is situation mein aap saamne wale se sabse zyada kya samajh ya support chahte the?",
             ]
         return [
-            "Feeling unheard or disconnected from the people who matter most hurts deeply.",
-            "Beneath the frustration or sadness, what is the one thing you most wished they had understood about you?",
+            "Feeling disconnected or misunderstood by people you care about really hurts.",
+            "What is the one thing you most wished they understood from your side?",
         ]
 
-    # 7. Overthinking / procrastination / focus
-    if re.search(r"\b(overthink|overthinking|procrastinat|focus|concentrat|stuck|blank)\b", lower):
-        if style != "en":
-            return [
-                "Overthinking aur procrastination aksar aalas nahi balki failure ke dar ya pressure ka reaction hota hai.",
-                "Abhi sirf 5-minute rule try karein: bina perfection ke sirf 5 minute shuru karein—aapka dimaag kis dar ki wajah se atak raha hai?",
-            ]
-        return [
-            "Procrastination and overthinking are rarely laziness—they are usually your brain trying to protect you from overwhelm or fear of getting it wrong.",
-            "Shrink the starting line to a messy 5-minute draft—what specific worry is making it feel too heavy to begin?",
-        ]
-
-    # 8. Gratitude / positive closure
+    # 9. Gratitude / good news
     if re.search(r"\b(thank|thanks|shukriya|dhanyawad|helpful|better)\b", lower):
         if style != "en":
             return [
-                "Mujhe bahut khushi hui ki baat karke aapko thoda halka aur clear laga.",
-                "Jab bhi aapko phir se baat karni ho, bas orb par tap kijiye—main yahin hoon.",
+                "Bahut badhiya! Mujhe khushi hai ki baat karke aapko accha laga.",
+                "Jab bhi kisi bhi topic par baat karni ho, bas orb par tap kijiye—main yahin hoon.",
             ]
         return [
-            "I am really glad taking a moment to talk helped bring a bit of clarity and relief.",
-            "Take good care of yourself today, and tap the orb anytime you want to reflect again.",
+            "Anytime! I am really glad chatting together felt helpful.",
+            "Feel free to tap the orb whenever you want to talk again.",
         ]
 
-    # 9. General emotion-aware response (avoids repeating prior fallback text)
-    candidates = {
-        EmotionLabel.ANXIOUS: [
-            "It sounds like your mind is running ahead into 'what-if' scenarios right now.",
-            "Notice your shoulders and jaw for a second and let them drop—what is the main thought driving that worry right now?",
-        ],
-        EmotionLabel.SAD: [
-            "I can hear how heavy today has felt, and you don't have to rush past it.",
-            "What happened around the time that heaviness started building up?",
-        ],
-        EmotionLabel.FRUSTRATED: [
-            "It makes complete sense to feel frustrated when things feel unfair or out of your control.",
-            "If you put into one plain sentence what annoyed or hurt you most, what would it be?",
-        ],
-        EmotionLabel.OVERWHELMED: [
-            "Trying to carry everything simultaneously would wear anyone down.",
-            "Let's pull out just one thread instead of fixing everything tonight—which piece is shouting loudest right now?",
-        ],
-        EmotionLabel.CONFUSED: [
-            "Sitting in uncertainty is uncomfortable, especially when every option has a trade-off.",
-            "What do you already know for sure, even inside the confusion?",
-        ],
-        EmotionLabel.HAPPY: [
-            "It feels genuinely uplifting to hear that brightness in your voice.",
-            "What part of today do you want to hold onto most?",
-        ],
-        EmotionLabel.CALM: [
-            "You sound grounded and steady right now.",
-            "What helped you protect that calm space today?",
-        ],
-    }.get(
-        emotion.label,
-        [
-            "I am listening carefully—go ahead at your own pace.",
-            "What feels like the most important thing on your mind right now?",
-        ],
-    )
-
-    if style != "en":
-        hi_candidates = {
+    # 10. Open conversational / emotion-aware fallback (differs by Free Talk vs Support)
+    if chat_mode == ChatMode.FREE_TALK and emotion.label in {EmotionLabel.NEUTRAL, EmotionLabel.HAPPY, EmotionLabel.CALM}:
+        if style != "en":
+            res = [
+                f"Main poori tarah aapki baat sun {raha} hoon—yeh sunne mein interesting lag raha hai!",
+                "Thoda aur detail mein bataiye, iske baare mein aapka kya plan ya thought hai?",
+            ]
+        else:
+            res = [
+                "I hear you, and I am right here chatting along with you.",
+                "Tell me a bit more about that—what are you thinking of doing next?",
+            ]
+    else:
+        en_map = {
             EmotionLabel.ANXIOUS: [
-                "Aisa lag raha hai ki aapka dimaag aage hone wali baaton ko lekar kaafi tension mein hai.",
+                "It sounds like your mind is racing ahead into 'what-if' scenarios right now.",
+                "What is the single main worry sitting at the center of it?",
+            ],
+            EmotionLabel.SAD: [
+                "I can hear how heavy today has felt, and you do not have to rush past it.",
+                "What happened around the time that heaviness started?",
+            ],
+            EmotionLabel.FRUSTRATED: [
+                "It makes total sense to feel frustrated when things feel unfair or stuck.",
+                "What part of the situation irritated you the most?",
+            ],
+            EmotionLabel.OVERWHELMED: [
+                "Carrying everything at the same time would wear anyone out.",
+                "Which one piece needs your attention first so the rest can wait?",
+            ],
+            EmotionLabel.CONFUSED: [
+                "Sitting between competing options is uncomfortable when the answer isn't obvious.",
+                "What part feels clearest to you even inside the uncertainty?",
+            ],
+        }
+        hi_map = {
+            EmotionLabel.ANXIOUS: [
+                "Lagta hai dimaag aage ki baaton ko lekar kaafi tension mein hai.",
                 "Is waqt sabse zyada kis ek baat ki chinta aapko ghere hue hai?",
             ],
             EmotionLabel.SAD: [
@@ -546,30 +570,36 @@ def _smart_local_responder(
                 "Kya aap share karna chahenge ki aaj kis baat ne aapko sabse zyada hurt kiya?",
             ],
             EmotionLabel.FRUSTRATED: [
-                "Jab cheezein hamare hisaab se nahi chaltin ya koi samajhta nahi, toh gussa aana bilkul natural hai.",
-                "Is poori baat mein sabse zyada kis cheez ne aapko pareshan kiya?",
+                "Jab cheezein hamare hisaab se nahi chaltin ya koi samajhta nahi, toh frustration hona natural hai.",
+                "Is baat mein sabse zyada kis cheez ne aapko pareshan kiya?",
             ],
             EmotionLabel.OVERWHELMED: [
-                "Ek saath itna saara load lena kisi ko bhi thaka sakta hai.",
-                "Abhi sab kuch solve karne ke bajay sirf ek sabse zaroori cheez bataiye jo aapko sabse bhaari lag rahi hai.",
+                "Ek saath itna saara pressure lena kisi ko bhi thaka sakta hai.",
+                "Abhi sab kuch solve karne ke bajay sirf ek sabse zaroori cheez bataiye jo sabse bhaari lag rahi hai.",
             ],
         }
-        candidates = hi_candidates.get(
+        res = (hi_map if style != "en" else en_map).get(
             emotion.label,
             [
-                "Main aapki baat poori dhyan se sun raha hoon, aap aaram se share kar sakte hain.",
-                "Is waqt aapke mann mein sabse pehle kaun sa vichar aa raha hai?",
+                "Main aapki baat dhyan se sun raha hoon, aap khulkar bol sakte hain."
+                if style != "en"
+                else "I am listening closely—go ahead and tell me more.",
+                "Iske aage kya hua, ya is par aap kya soch rahe hain?"
+                if style != "en"
+                else "What else is on your mind about it?",
             ],
         )
 
-    # Anti-repetition check against prior turns
-    if candidates[0] in prior_assistant:
-        return [
-            "Thank you for sharing more context—I am following along with what you are going through.",
-            "From everything you just described, what small shift or support would help you most in the next hour?",
-        ] if style == "en" else [
-            "Shukriya aur khulkar batane ke liye—main aapki baat samajh raha hoon.",
-            "Jo kuch aapne abhi share kiya, uske baad agle ek ghante mein aapko sabse zyada kis cheez se aaram milega?",
-        ]
-
-    return candidates
+    if res[0] in prior_assistant:
+        return (
+            [
+                "Main aapke saath follow kar raha hoon—aapne jo abhi bataya woh kaafi clear hai.",
+                "Is waqt aapko sabse accha next step kya lag raha hai?",
+            ]
+            if style != "en"
+            else [
+                "I am following right along with what you just shared.",
+                "Given how you feel right now, what feels like the best next move or topic to explore?",
+            ]
+        )
+    return res

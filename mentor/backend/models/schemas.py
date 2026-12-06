@@ -12,6 +12,16 @@ class Language(str, Enum):
     HI = "hi"
 
 
+class VoiceGender(str, Enum):
+    FEMALE = "female"  # She
+    MALE = "male"      # He
+
+
+class ChatMode(str, Enum):
+    FREE_TALK = "free_talk"  # Open friendly conversation on any topic
+    SUPPORT = "support"      # Focused emotional reflection & grounding
+
+
 class EmotionLabel(str, Enum):
     ANXIOUS = "anxious"
     SAD = "sad"
@@ -29,6 +39,7 @@ class WSMessageType(str, Enum):
     AUDIO_END = "audio_end"
     TEXT_INPUT = "text_input"
     SET_LANGUAGE = "set_language"
+    SET_PERSONA = "set_persona"
     SESSION_END = "session_end"
     # Server -> Client
     TRANSCRIPT = "transcript"
@@ -45,6 +56,8 @@ class WSMessageType(str, Enum):
 
 class SessionStartRequest(BaseModel):
     language: Language = Language.EN
+    voice_gender: VoiceGender = VoiceGender.FEMALE
+    chat_mode: ChatMode = ChatMode.FREE_TALK
     raw_identity: str | None = None
     hashed_identity: str | None = None
 
@@ -53,12 +66,16 @@ class SessionStartResponse(BaseModel):
     session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     anon_session_hash: str
     language: Language
+    voice_gender: VoiceGender = VoiceGender.FEMALE
+    chat_mode: ChatMode = ChatMode.FREE_TALK
 
 
 class TextTurnRequest(BaseModel):
     session_id: str
     text: str
     language: Language = Language.EN
+    voice_gender: VoiceGender = VoiceGender.FEMALE
+    chat_mode: ChatMode = ChatMode.FREE_TALK
 
 
 class FeedbackRequest(BaseModel):

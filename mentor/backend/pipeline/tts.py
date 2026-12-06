@@ -1,8 +1,10 @@
 """
-Mentor — Text-to-Speech (TTS) Stage.
+Mentor — Text-to-Speech (TTS) Stage (Female 'She' & Male 'He' Voices).
 
-Primary: Edge-TTS (`en-IN-NeerjaNeural` / `hi-IN-SwaraNeural`)
-Fallback: gTTS (or instant browser SpeechSynthesis when offline)
+Primary: Edge-TTS neural voices:
+  - Female (She): en-IN-NeerjaNeural (EN), hi-IN-SwaraNeural (HI)
+  - Male   (He):  en-IN-PrabhatNeural (EN), hi-IN-MadhurNeural (HI)
+Fallback: gTTS (or browser SpeechSynthesis with gender preference when offline)
 """
 from __future__ import annotations
 import asyncio
@@ -10,25 +12,31 @@ import io
 import time
 
 from config import get_settings
-from models.schemas import Language
+from models.schemas import Language, VoiceGender
 from utils.logger import get_logger
 
 log = get_logger(__name__)
 
 
-def _get_voice(language: Language) -> str:
+def get_voice_name(language: Language, voice_gender: VoiceGender = VoiceGender.FEMALE) -> str:
     s = get_settings()
+    if voice_gender == VoiceGender.MALE:
+        return s.tts_voice_hindi_male if language == Language.HI else s.tts_voice_english_male
     return s.tts_voice_hindi if language == Language.HI else s.tts_voice_english
 
 
-async def synthesize_to_bytes(text: str, language: Language) -> bytes:
+async def synthesize_to_bytes(
+    text: str,
+    language: Language,
+    voice_gender: VoiceGender = VoiceGender.FEMALE,
+) -> bytes:
     """Convert a single complete sentence into a valid MP3 byte buffer."""
     clean = (text or "").strip()
     if not clean:
         return b""
 
     t0 = time.monotonic()
-    voice = _get_voice(language)
+    voice = get_voice_name(language, voice_gender)
 
     try:
         import edge_tts  # type: ignore

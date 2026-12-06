@@ -43,6 +43,7 @@ export interface WsHookReturn {
   sendAudioTurn: (wavBuffer: ArrayBuffer) => void
   sendTextTurn: (text: string) => void
   setLanguage: (lang: 'en' | 'hi') => void
+  setPersona: (voiceGender: 'female' | 'male', chatMode: 'free_talk' | 'support') => void
   sendSessionEnd: () => void
 }
 
@@ -236,6 +237,14 @@ export function useWebSocket(): WsHookReturn {
     }
   }, [])
 
+  const setPersona = useCallback((voiceGender: 'female' | 'male', chatMode: 'free_talk' | 'support') => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: 'set_persona', payload: { voice_gender: voiceGender, chat_mode: chatMode } })
+      )
+    }
+  }, [])
+
   const sendSessionEnd = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'session_end', payload: {} }))
@@ -259,6 +268,7 @@ export function useWebSocket(): WsHookReturn {
     sendAudioTurn,
     sendTextTurn,
     setLanguage,
+    setPersona,
     sendSessionEnd,
   }
 }

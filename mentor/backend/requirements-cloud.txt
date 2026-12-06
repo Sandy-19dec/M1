@@ -1,0 +1,26 @@
+# Lightweight requirements for Free-Tier Cloud Hosting (Render, Hugging Face Spaces, Koyeb, Railway)
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+websockets==15.0.1
+python-multipart==0.0.20
+
+pydantic==2.11.4
+pydantic-settings==2.6.1
+python-dotenv==1.0.1
+
+httpx==0.28.1
+anyio==4.9.0
+
+# Lightweight ML (Emotion + Pre-LLM Crisis Intent Classifier, <80 MB RAM)
+scikit-learn==1.6.1
+numpy==2.2.5
+
+# Neural Voice TTS (Free, supports She & He Indian voices)
+edge-tts==6.1.12
+gTTS==2.5.4
+
+# Security & Optional Postgres/Redis
+cryptography==44.0.0
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+redis[asyncio]==5.2.0

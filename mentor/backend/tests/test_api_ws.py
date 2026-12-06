@@ -88,9 +88,20 @@ class TestApiAndWebSocket(unittest.TestCase):
                 "session_id": sid,
                 "text": "Mujhe kal ke interview ki bahut tension ho rahi hai",
                 "language": "hi",
+                "voice_gender": "male",
+                "chat_mode": "free_talk",
             }).json()
             self.assertEqual(r_hinglish["emotion"]["label"], "anxious")
             self.assertTrue(any(w in r_hinglish["response"].lower() for w in ["interview", "tension", "exam"]))
+
+            r_intro = client.post("/api/turn/text", json={
+                "session_id": sid,
+                "text": "Who are you and what can you do?",
+                "language": "en",
+                "voice_gender": "female",
+                "chat_mode": "free_talk",
+            }).json()
+            self.assertIn("mentor", r_intro["response"].lower())
 
     def test_tls_cert_and_qr_generation(self) -> None:
         import ssl

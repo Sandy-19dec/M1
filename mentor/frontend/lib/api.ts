@@ -16,11 +16,15 @@ export interface FeedbackRequest {
   helpful: boolean
 }
 
-export async function startSession(language: 'en' | 'hi' = 'en'): Promise<SessionStartResponse> {
+export async function startSession(
+  language: 'en' | 'hi' = 'en',
+  voice_gender: 'female' | 'male' = 'female',
+  chat_mode: 'free_talk' | 'support' = 'free_talk'
+): Promise<SessionStartResponse> {
   const response = await fetch(`${BACKEND_URL}/api/session/start`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ language }),
+    body: JSON.stringify({ language, voice_gender, chat_mode }),
   })
   if (!response.ok) {
     throw new Error(`Session start failed: ${response.status}`)
@@ -44,6 +48,11 @@ export async function submitFeedback(feedback: FeedbackRequest): Promise<void> {
   })
 }
 
-export function buildWsUrl(sessionId: string, language: 'en' | 'hi'): string {
-  return `${WS_URL}/ws/${sessionId}?language=${language}`
+export function buildWsUrl(
+  sessionId: string,
+  language: 'en' | 'hi',
+  voiceGender: 'female' | 'male' = 'female',
+  chatMode: 'free_talk' | 'support' = 'free_talk'
+): string {
+  return `${WS_URL}/ws/${sessionId}?language=${language}&voice_gender=${voiceGender}&chat_mode=${chatMode}`
 }
