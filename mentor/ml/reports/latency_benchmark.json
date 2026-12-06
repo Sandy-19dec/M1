@@ -3,20 +3,20 @@
   "crisis_recall": 1.0,
   "crisis_false_positives": 0,
   "safety_ms": {
-    "mean": 3.281,
-    "p95": 9.073,
-    "max": 12.463
+    "mean": 0.984,
+    "p95": 1.986,
+    "max": 2.469
   },
   "emotion_ms": {
-    "mean": 4.745,
-    "p95": 12.58
+    "mean": 1.282,
+    "p95": 1.91
   },
   "llm_ttft_ms": {
-    "mean": 0.059,
-    "p95": 0.126
+    "mean": 17.973,
+    "p95": 0.144
   },
   "pipeline_non_audio_ms": {
-    "mean": 7.997,
-    "p95": 19.075
+    "mean": 16.687,
+    "p95": 4.255
   }
 }

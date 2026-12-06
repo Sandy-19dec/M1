@@ -1,92 +1,54 @@
 # Mentor — Bilingual Emotion-Aware Mental Health Voice Agent
 
-> Phase 1: Bilingual Emotion-Aware Voice Pipeline + Deterministic Crisis Guardrail + Zero-Knowledge Pseudonymization
+> Laptop & Mobile PWA Voice Companion · Real-Time Speech + Emotion + Crisis Guardrail + Zero-Knowledge Privacy
 
-Mentor is a voice-first AI emotional-support companion supporting **English**, **Hindi**, and **Hinglish** code-switching. It keeps perceived latency low through sentence-boundary LLM-to-TTS streaming, enforces a deterministic pre-LLM crisis guardrail with Indian helpline routing, and guarantees zero raw transcript persistence even to administrators.
-
----
-
-## Architecture Pipeline
-
-```text
-Audio (16kHz WAV / WebM)
-  └─> STT (Groq whisper-large-v3-turbo / Faster-Whisper)
-        └─> Deterministic Safety Guardrail (<15 ms: Regex + TF-IDF LogisticRegression)
-              ├── [CRISIS] ──> Bypass LLM ──> Hardcoded Empathetic Audio + Helplines (Tele-MANAS 14416)
-              └── [SAFE]   ──> Emotion Classifier (xlm-roberta / bilingual TF-IDF LR, 8 classes)
-                                 └─> Empathetic Reasoning LLM (Gemini 2.5 Flash / Groq Llama SSE)
-                                       └─> Sentence-Boundary Buffer (. ? ! ।)
-                                             └─> Concurrent TTS Queue (Edge-TTS en-IN / hi-IN)
-                                                   └─> WebSocket Binary MP3 Stream -> Client
-```
+Mentor is a voice-first AI emotional-support companion supporting **English**, **Hindi**, and **Hinglish** code-switching across both **Laptop** and **Mobile** browsers.
 
 ---
 
-## Privacy-by-Design Database Schema
+## One-Click Launch (Laptop + Mobile with HTTPS & QR)
 
-| Table | Stored Fields | Access & Retention |
-|-------|---------------|--------------------|
-| `users` | `user_id` (UUID), `hashed_identity` (salted SHA-256), `preferred_language` | Auth service only; zero FK link to `sessions` |
-| `sessions` | `anon_session_hash` (salted HMAC-SHA256), `detected_emotions`, `dominant_emotion`, `helpful_score`, timestamps | Admin & analytics only; zero trace back to `user_id` |
-| `curated_training_samples` | `anon_session_hash`, `emotion_sequence`, `reflection_summary`, `helpful_score` | Phase 2 LoRA/QLoRA curation without raw transcripts |
-| `transcripts` | **Never persisted** (PII-scrubbed, AES-256-GCM encrypted in Redis/RAM with 15-min TTL, wiped on exit) | Nobody (not even Admin) can read past confessions |
+Double-click `mentor/start_mentor.bat` or run:
+
+```powershell
+C:\Python313\python.exe mentor\start_mentor.py
+```
+
+This automatically:
+1. Starts the **Laptop UI** at `http://localhost:8000`
+2. Generates a local SAN TLS certificate and starts the **Mobile HTTPS server** at `https://<your-LAN-IP>:8443` (required by Android Chrome & iOS Safari for microphone access over Wi-Fi)
+3. Prints a **scannable QR code** in the terminal (and in the web UI's **Mobile QR** button) so you can open Mentor on your phone immediately
+4. Installs cleanly as a **PWA** on laptop and mobile
 
 ---
 
-## Quick Start
+## Key Features & Fixes
 
-### Option A: Instant Local Run (Python only — Zero-Build Web UI Included)
-FastAPI serves an interactive Voice Orb web interface directly at `http://localhost:8000/`.
-
-```bash
-cd mentor/backend
-cp .env.example .env          # optionally add GROQ_API_KEY and GEMINI_API_KEY
-uvicorn main:app --reload --port 8000
-```
-
-> Without external API keys, Mentor automatically runs in local fallback mode (bilingual `scikit-learn` emotion + crisis intent classifiers, reflective bilingual fallback responses, and `gTTS` audio fallback) so you can test the entire UI & safety flow immediately.
-
-### Option B: Full Stack with Docker + Next.js 14
-```bash
-cd mentor
-cp .env.example .env
-cp backend/.env.example backend/.env
-docker-compose up -d --build
-```
-
-Then start the Next.js frontend:
-```bash
-cd mentor/frontend
-cp .env.local.example .env.local
-npm install
-npm run dev                   # http://localhost:3000
-```
+- **Dual-Engine Hearing (Laptop & Mobile)**:
+  - Live Browser `SpeechRecognition` (`en-IN` / `hi-IN`) with real-time interim captions (works with zero API keys!)
+  - Silent-gain 16kHz PCM16 WAV recorder with adaptive noise-floor VAD + Groq Whisper (`whisper-large-v3-turbo`) / `faster-whisper` support
+  - Automatic echo guard pauses microphone listening while Mentor speaks
+- **Smart Multi-Brain Reasoning**:
+  - Supports **Gemini 2.5 Flash**, **Groq Llama 3.3**, **OpenAI**, **Local Ollama**, and a **Context-Aware Bilingual Offline Engine**
+  - Configure keys directly from the **AI Setup** button in the web UI (`POST /api/settings/keys`)
+- **Automation Built-In**:
+  - **Auto-Loop Voice Mode**: Hands-free continuous conversation loop
+  - **1-Tap Guided Routines**: 4-7-8 Stress Reset, 5-4-3-2-1 Grounding, Morning Check-In, Evening Wind-Down
+  - **Daily Check-In Scheduler**: Browser notifications at your chosen morning & evening times
+- **Deterministic Pre-LLM Crisis Guardrail (< 15 ms)**:
+  - Regex + local TF-IDF `LogisticRegression` classifier routes crisis utterances directly to Indian helplines (**Tele-MANAS `14416`**, **Vandrevala Foundation `1860-2662-345`**, **iCall `9152987821`**, **AASRA `9820466627`**)
+- **Zero-Knowledge Privacy**:
+  - PII scrubbing (`scrub_pii`), AES-256-GCM / authenticated CTR encrypted ephemeral RAM/Redis memory, 15-min TTL, immediate wipe on disconnect, and zero raw transcript persistence
 
 ---
 
-## ML Training, Evaluation & Latency Benchmarks
+## Tests & Benchmarks
 
-```bash
-# 1. Download GoEmotions + Hindi/Hinglish augmentation
-python ml/data/download_data.py
+```powershell
+cd mentor\backend
+C:\Python313\python.exe -m unittest discover -s tests -p "test_*.py" -v
 
-# 2. Fine-tune xlm-roberta-base on Mentor's 8-class taxonomy
-python ml/train_emotion.py --epochs 3 --output_dir ml/models/emotion_v1
-
-# 3. Evaluate F1-score & confusion matrix (--baseline runs without downloading weights)
-python ml/evaluate_emotion.py --baseline --output_dir ml/reports
-
-# 4. Run 50-turn pipeline & safety latency benchmark
-python ml/benchmark_pipeline.py
-```
-
----
-
-## Tests
-
-```bash
-cd mentor/backend
-python -m unittest discover -s tests -p "test_*.py"
-# or with pytest:
-pytest tests/ -v
+cd ..\
+C:\Python313\python.exe ml\evaluate_emotion.py --baseline --output_dir ml\reports
+C:\Python313\python.exe ml\benchmark_pipeline.py
 ```

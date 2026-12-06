@@ -6,10 +6,11 @@ venv/
 *.db
 *.sqlite3
 
-# Environment
+# Environment & TLS Certs
 .env
 **/.env
 **/.env.local
+**/.certs/
 
 # Node / Next.js
 **/node_modules/

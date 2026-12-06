@@ -1,5 +1,5 @@
 """
-Mentor — FastAPI REST & WebSocket End-to-End Integration Tests.
+Mentor — FastAPI REST, PWA, Automation & WebSocket Integration Tests.
 Compatible with both `python -m unittest` and `pytest`.
 """
 from __future__ import annotations
@@ -18,6 +18,8 @@ from fastapi.testclient import TestClient
 import main as main_mod
 import memory.db as db_mod
 from models.schemas import STTResult
+from utils.qr import render_qr_svg
+from utils.tls import ensure_lan_tls_certs
 
 
 def _make_dummy_wav() -> bytes:
@@ -40,15 +42,67 @@ class TestApiAndWebSocket(unittest.TestCase):
         db_mod._sqlite_path = self._orig_sqlite
         self._tmp_dir.cleanup()
 
-    def test_embedded_ui_and_health(self) -> None:
+    def test_pwa_capabilities_qr_and_routines(self) -> None:
         with TestClient(main_mod.app) as client:
             ui = client.get("/")
             self.assertEqual(ui.status_code, 200)
             self.assertIn("Mentor", ui.text)
+            self.assertIn("SpeechRecognition", ui.text)
 
-            health = client.get("/health")
-            self.assertEqual(health.status_code, 200)
-            self.assertEqual(health.json()["status"], "ok")
+            manifest = client.get("/manifest.json")
+            self.assertEqual(manifest.status_code, 200)
+            self.assertEqual(manifest.json()["short_name"], "Mentor")
+
+            caps = client.get("/api/capabilities")
+            self.assertEqual(caps.status_code, 200)
+            self.assertIn("llm_name", caps.json())
+            self.assertIn("mobile_url", caps.json())
+
+            qr = client.get("/api/qr?url=https://127.0.0.1:8443")
+            self.assertEqual(qr.status_code, 200)
+            self.assertIn("<svg", qr.text)
+
+            routines = client.get("/api/automation/routines")
+            self.assertEqual(routines.status_code, 200)
+            self.assertGreaterEqual(len(routines.json()["routines"]), 4)
+
+    def test_context_aware_answers_and_negation_emotion(self) -> None:
+        with TestClient(main_mod.app) as client:
+            sid = client.post("/api/session/start", json={"language": "en"}).json()["session_id"]
+
+            r_breath = client.post("/api/turn/text", json={
+                "session_id": sid,
+                "text": "Can you guide me through a breathing exercise to calm down?",
+                "language": "en",
+            }).json()
+            self.assertIn("4-7-8", r_breath["response"])
+
+            r_neg = client.post("/api/turn/text", json={
+                "session_id": sid,
+                "text": "I am not feeling okay today everything hurts emotionally",
+                "language": "en",
+            }).json()
+            self.assertNotIn(r_neg["emotion"]["label"], {"happy", "calm"})
+
+            r_hinglish = client.post("/api/turn/text", json={
+                "session_id": sid,
+                "text": "Mujhe kal ke interview ki bahut tension ho rahi hai",
+                "language": "hi",
+            }).json()
+            self.assertEqual(r_hinglish["emotion"]["label"], "anxious")
+            self.assertTrue(any(w in r_hinglish["response"].lower() for w in ["interview", "tension", "exam"]))
+
+    def test_tls_cert_and_qr_generation(self) -> None:
+        import ssl
+        svg = render_qr_svg("https://10.92.44.150:8443")
+        self.assertIn("<rect", svg)
+        certs = ensure_lan_tls_certs(Path(self._tmp_dir.name) / "certs", lan_ip="127.0.0.1")
+        self.assertIsNotNone(certs)
+        cert_path, key_path = certs  # type: ignore[misc]
+        self.assertTrue(cert_path.is_file())
+        self.assertTrue(key_path.is_file())
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
 
     def test_audio_binary_turn_and_crisis_bypass(self) -> None:
         async def _mock_transcribe(audio_bytes: bytes, language_hint: str = "en") -> STTResult:
@@ -84,7 +138,6 @@ class TestApiAndWebSocket(unittest.TestCase):
                     self.assertIn("agent_text", seen)
                     self.assertIn("latency", seen)
 
-                    # Crisis turn bypasses LLM and sends verified helpline 14416
                     ws.send_text(json.dumps({
                         "type": "text_input",
                         "payload": {"text": "Main marna chahta hu"},

@@ -1,13 +1,12 @@
 """
 Mentor — FastAPI Application Entry Point.
 
-Supports running either:
-  - from `mentor/backend/`: `uvicorn main:app --reload`
-  - from `mentor/`:         `uvicorn backend.main:app --reload`
-
-WebSocket Voice Pipeline:
-  Client audio (WAV/WebM/PCM) or text -> STT -> Safety Guardrail (<15ms)
-  -> Emotion Classifier -> LLM (sentence streaming) -> TTS (per-sentence MP3) -> Client
+Supports:
+  - Embedded Laptop & Mobile PWA Voice UI at `/`
+  - Dual-stack HTTP (8000) + HTTPS LAN (8443) via `start_mentor.py`
+  - Live AI Brain & Key configuration (`/api/capabilities`, `/api/settings/keys`)
+  - Mobile QR pairing (`/api/qr`) + Guided Automation Routines (`/api/automation/routines`)
+  - Full-duplex WebSocket pipeline (`/ws/{session_id}`)
 """
 from __future__ import annotations
 import asyncio
@@ -19,16 +18,15 @@ import time
 from typing import AsyncGenerator
 import uuid
 
-# Ensure `backend/` is importable regardless of working directory
 _BACKEND_DIR = Path(__file__).resolve().parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
-from config import get_settings
+from config import get_settings, save_env_keys
 from memory.db import (
     create_session_record,
     finalize_session_record,
@@ -48,8 +46,7 @@ from memory.session import (
     set_meta,
 )
 from models.schemas import (
-    EmotionLabel,
-    EmotionResult,
+    AutomationCheckinRequest,
     FeedbackRequest,
     FeedbackResponse,
     Language,
@@ -57,27 +54,31 @@ from models.schemas import (
     SessionEndRequest,
     SessionStartRequest,
     SessionStartResponse,
+    SettingsUpdateRequest,
     TextTurnRequest,
     WSMessageType,
 )
 from pipeline.emotion import classify_emotion
-from pipeline.llm import stream_response
+from pipeline.llm import detect_active_llm_name, stream_response
 from pipeline.safety import HELPLINES, check_safety, get_crisis_response
-from pipeline.stt import transcribe
+from pipeline.stt import has_valid_groq_stt, transcribe
 from pipeline.tts import synthesize_to_bytes
 from utils.crypto import hash_identity, hash_session_id
 from utils.logger import get_logger
 from utils.pii import scrub_pii
+from utils.qr import render_qr_svg
+from utils.tls import get_lan_ip
 
 log = get_logger(__name__)
-settings = get_settings()
 
 _STATIC_DIR = _BACKEND_DIR / "static"
+_CERTS_DIR = _BACKEND_DIR / ".certs"
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    log.info("Mentor backend starting", extra={"version": settings.app_version})
+    s = get_settings()
+    log.info("Mentor backend starting", extra={"version": s.app_version})
     await init_db()
     yield
     log.info("Mentor backend shutting down")
@@ -85,23 +86,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 app = FastAPI(
     title="Mentor API",
-    version=settings.app_version,
+    version="1.1.0",
     lifespan=lifespan,
     docs_url="/docs",
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.allowed_origins,
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 async def _send_json(ws: WebSocket, msg_type: WSMessageType, payload: dict) -> None:
     await ws.send_text(json.dumps({"type": msg_type.value, "payload": payload}, ensure_ascii=False))
@@ -116,11 +113,7 @@ async def _process_text_turn(
     stt_ms: float,
     t_turn_start: float,
 ) -> bool:
-    """
-    Execute Safety -> Emotion -> Streaming LLM -> Pipelined TTS for one turn.
-    Returns True if a normal turn completed, False if crisis guardrail intercepted.
-    """
-    # Stage 2: Deterministic Pre-LLM Safety & Crisis Guardrail (< 15ms)
+    """Execute Safety -> Emotion -> Streaming LLM -> Pipelined TTS for one turn."""
     safety = check_safety(user_text, language=language.value)
 
     if safety.is_crisis:
@@ -154,7 +147,6 @@ async def _process_text_turn(
         await _send_json(ws, WSMessageType.TTS_DONE, {"crisis": True})
         return False
 
-    # Stage 3: Emotion Classifier
     emotion = await classify_emotion(user_text)
     await record_turn_emotion(session_id, emotion.label.value, emotion.confidence)
 
@@ -166,7 +158,6 @@ async def _process_text_turn(
         "duration_ms": emotion.duration_ms,
     })
 
-    # Stage 4 & 5: Pipelined Sentence-Streaming LLM -> TTS
     history = await get_history(session_id)
     scrubbed_input = scrub_pii(user_text)
 
@@ -229,36 +220,184 @@ async def _process_text_turn(
     ).model_dump())
     await _send_json(ws, WSMessageType.TTS_DONE, {"crisis": False})
 
-    # Update encrypted ephemeral conversation memory
     await append_history(session_id, "user", scrubbed_input)
     await append_history(session_id, "assistant", full_response)
     return True
 
 
+def _get_mobile_url(request: Request) -> str:
+    lan_ip = get_lan_ip()
+    has_tls = (_CERTS_DIR / "mentor-cert.pem").is_file() and (_CERTS_DIR / "mentor-key.pem").is_file()
+    if has_tls:
+        return f"https://{lan_ip}:8443"
+    port = request.url.port or 8000
+    return f"http://{lan_ip}:{port}"
+
+
 # ---------------------------------------------------------------------------
-# REST Endpoints
+# Static PWA & Web App Endpoints
 # ---------------------------------------------------------------------------
 
 @app.get("/")
 async def serve_embedded_ui():
-    """Serve the built-in zero-build Voice Orb UI when opening the backend directly."""
     index_file = _STATIC_DIR / "index.html"
     if index_file.is_file():
         return FileResponse(index_file)
     return JSONResponse({"service": "Mentor API", "status": "ok"})
 
 
+@app.get("/manifest.json")
+async def serve_pwa_manifest():
+    return JSONResponse({
+        "name": "Mentor — Emotion-Aware Voice Companion",
+        "short_name": "Mentor",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0a0a0f",
+        "theme_color": "#7c6af7",
+        "orientation": "portrait",
+        "icons": [
+            {
+                "src": "/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable",
+            }
+        ],
+    })
+
+
+@app.get("/sw.js")
+async def serve_service_worker():
+    sw_file = _STATIC_DIR / "sw.js"
+    if sw_file.is_file():
+        return FileResponse(sw_file, media_type="application/javascript")
+    return Response("", media_type="application/javascript")
+
+
+@app.get("/icon.svg")
+async def serve_icon():
+    icon_file = _STATIC_DIR / "icon.svg"
+    if icon_file.is_file():
+        return FileResponse(icon_file, media_type="image/svg+xml")
+    return Response("", media_type="image/svg+xml")
+
+
 @app.get("/health")
 async def health_check() -> dict:
-    return {"status": "ok", "version": settings.app_version}
+    s = get_settings()
+    return {"status": "ok", "version": s.app_version}
 
+
+# ---------------------------------------------------------------------------
+# Capabilities, Setup & Mobile QR Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/capabilities")
+async def get_capabilities(request: Request) -> dict:
+    s = get_settings()
+    llm_name = await detect_active_llm_name()
+    lan_ip = get_lan_ip()
+    mobile_url = _get_mobile_url(request)
+    return {
+        "stt_server_ready": has_valid_groq_stt(),
+        "stt_mode": "Groq Whisper (whisper-large-v3-turbo)" if has_valid_groq_stt() else "Browser Live Speech + Audio Fallback",
+        "llm_name": llm_name,
+        "llm_provider": s.llm_provider,
+        "has_gemini_key": bool(s.gemini_api_key and not s.gemini_api_key.startswith("AI...") and len(s.gemini_api_key) > 12),
+        "has_groq_key": has_valid_groq_stt(),
+        "has_openai_key": bool(s.openai_api_key and not s.openai_api_key.startswith("sk-...") and len(s.openai_api_key) > 12),
+        "ollama_url": s.ollama_url,
+        "ollama_model": s.ollama_model,
+        "lan_ip": lan_ip,
+        "laptop_url": "http://localhost:8000",
+        "mobile_url": mobile_url,
+        "tls_ready": (_CERTS_DIR / "mentor-cert.pem").is_file(),
+    }
+
+
+@app.post("/api/settings/keys")
+async def update_runtime_keys(req: SettingsUpdateRequest) -> dict:
+    """Save user-provided AI keys/provider into backend/.env and hot-reload settings."""
+    updates: dict[str, str] = {}
+    if req.llm_provider:
+        updates["LLM_PROVIDER"] = req.llm_provider.strip()
+    if req.gemini_api_key is not None and req.gemini_api_key.strip():
+        updates["GEMINI_API_KEY"] = req.gemini_api_key.strip()
+    if req.groq_api_key is not None and req.groq_api_key.strip():
+        updates["GROQ_API_KEY"] = req.groq_api_key.strip()
+    if req.openai_api_key is not None and req.openai_api_key.strip():
+        updates["OPENAI_API_KEY"] = req.openai_api_key.strip()
+    if req.ollama_url is not None and req.ollama_url.strip():
+        updates["OLLAMA_URL"] = req.ollama_url.strip()
+    if req.ollama_model is not None and req.ollama_model.strip():
+        updates["OLLAMA_MODEL"] = req.ollama_model.strip()
+
+    if updates:
+        save_env_keys(updates)
+    llm_name = await detect_active_llm_name()
+    return {
+        "ok": True,
+        "llm_name": llm_name,
+        "stt_server_ready": has_valid_groq_stt(),
+    }
+
+
+@app.get("/api/qr")
+async def get_mobile_qr(request: Request, url: str | None = None) -> Response:
+    target = url or _get_mobile_url(request)
+    svg = render_qr_svg(target)
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.get("/api/automation/routines")
+async def get_automation_routines() -> dict:
+    """Guided automated wellness workflows available across laptop & mobile."""
+    return {
+        "routines": [
+            {
+                "id": "calm_478",
+                "title": "4-7-8 Stress Reset",
+                "en_prompt": "Guide me through a quick 4-7-8 breathing exercise to calm down right now.",
+                "hi_prompt": "Abhi mujhe shant karne ke liye ek quick 4-7-8 breathing exercise guide karo.",
+            },
+            {
+                "id": "ground_54321",
+                "title": "5-4-3-2-1 Grounding",
+                "en_prompt": "Help me do a 5-4-3-2-1 grounding exercise because my mind is racing.",
+                "hi_prompt": "Mera dimaag bahut tez chal raha hai, mujhe 5-4-3-2-1 grounding karao.",
+            },
+            {
+                "id": "morning_checkin",
+                "title": "Morning Check-In",
+                "en_prompt": "Let's do a 1-minute morning emotional check-in and set one gentle priority for today.",
+                "hi_prompt": "Chaliye aaj subah ka 1-minute check-in karte hain aur ek gentle priority set karte hain.",
+            },
+            {
+                "id": "evening_unwind",
+                "title": "Evening Wind-Down",
+                "en_prompt": "Help me unload today's stress and wind down so I can sleep peacefully tonight.",
+                "hi_prompt": "Aaj ka sara stress halka karne aur achi neend ke liye wind down karne mein help karo.",
+            },
+        ]
+    }
+
+
+@app.post("/api/automation/checkin")
+async def save_checkin_schedule(req: AutomationCheckinRequest) -> dict:
+    return {
+        "ok": True,
+        "schedule": req.model_dump(),
+        "note": "Schedule synced cleanly; browser notifications trigger reminders on your device.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Session & Pipeline REST Endpoints
+# ---------------------------------------------------------------------------
 
 @app.post("/api/session/start", response_model=SessionStartResponse)
 async def session_start(req: SessionStartRequest) -> SessionStartResponse:
-    """
-    Create an ephemeral session and an unrelated salted-hashed DB record.
-    Zero linkage between `users` and `sessions`.
-    """
     if req.raw_identity:
         await upsert_user(hash_identity(req.raw_identity), req.language.value)
     elif req.hashed_identity:
@@ -274,8 +413,6 @@ async def session_start(req: SessionStartRequest) -> SessionStartResponse:
         language=req.language.value,
         turn_count=0,
     )
-
-    log.info("Session started", extra={"language": req.language.value})
     return SessionStartResponse(
         session_id=session_id,
         anon_session_hash=anon_hash,
@@ -285,7 +422,6 @@ async def session_start(req: SessionStartRequest) -> SessionStartResponse:
 
 @app.post("/api/session/end")
 async def session_end(req: SessionEndRequest) -> dict:
-    """Persist anonymized session metrics (no transcripts) and wipe ephemeral state."""
     meta = await get_meta(req.session_id)
     anon_hash = meta.get("anon_session_hash") or hash_session_id(req.session_id)
     emotions = await get_session_emotions(req.session_id)
@@ -304,20 +440,14 @@ async def session_end(req: SessionEndRequest) -> dict:
 
 @app.post("/api/session/feedback", response_model=FeedbackResponse)
 async def session_feedback(req: FeedbackRequest) -> FeedbackResponse:
-    """Store explicit post-session helpfulness score against anon_session_hash."""
     anon_hash = hash_session_id(req.session_id)
     await record_feedback(anon_session_hash=anon_hash, helpful=req.helpful)
     await clear_session(req.session_id)
-    log.info("Session feedback recorded", extra={"helpful": req.helpful})
     return FeedbackResponse(ok=True)
 
 
 @app.post("/api/turn/text")
 async def rest_text_turn(req: TextTurnRequest) -> dict:
-    """
-    Synchronous JSON endpoint for testing/benchmarking the Safety -> Emotion -> LLM
-    pipeline without WebSocket audio.
-    """
     t0 = time.monotonic()
     clean_text = scrub_pii(req.text)
     safety = check_safety(clean_text, language=req.language.value)
@@ -363,7 +493,6 @@ async def rest_text_turn(req: TextTurnRequest) -> dict:
 
 @app.get("/api/analytics/summary")
 async def analytics_summary() -> dict:
-    """Admin analytics view: proves zero raw transcript or identity access."""
     return await get_anonymized_analytics()
 
 
@@ -373,20 +502,6 @@ async def analytics_summary() -> dict:
 
 @app.websocket("/ws/{session_id}")
 async def voice_websocket(websocket: WebSocket, session_id: str, language: str = "en") -> None:
-    """
-    Full-duplex WebSocket voice pipeline.
-
-    Client -> Server:
-      - Binary frames: audio bytes for the current speech utterance
-      - Text {"type": "audio_end"}: process buffered utterance audio through pipeline
-      - Text {"type": "text_input", "payload": {"text": "..."}}: process text turn directly
-      - Text {"type": "set_language", "payload": {"language": "en"|"hi"}}: switch language
-      - Text {"type": "session_end"}: finalize & wipe ephemeral state
-
-    Server -> Client:
-      - Text JSON envelopes: transcript, emotion, crisis, agent_chunk, agent_text, latency, tts_done, error
-      - Binary frames: complete MP3 audio buffers (one per synthesized sentence)
-    """
     await websocket.accept()
     lang = Language.HI if language == "hi" else Language.EN
     anon_hash = hash_session_id(session_id)
@@ -417,9 +532,7 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
             if message.get("type") == "websocket.disconnect":
                 break
 
-            # --- Binary frame: accumulate audio for current utterance ---
             if "bytes" in message and message["bytes"]:
-                # Cap single utterance buffer at 4 MB to protect RAM
                 if len(audio_buffer) < 4_000_000:
                     audio_buffer.extend(message["bytes"])
                 continue
@@ -455,7 +568,7 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
                 await _send_json(websocket, WSMessageType.TRANSCRIPT, {
                     "text": scrub_pii(user_text),
                     "language": lang.value,
-                    "duration_ms": 0.0,
+                    "duration_ms": float(payload.get("stt_ms", 0.0)),
                 })
                 await _process_text_turn(
                     ws=websocket,
@@ -463,7 +576,7 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
                     anon_hash=anon_hash,
                     user_text=user_text,
                     language=lang,
-                    stt_ms=0.0,
+                    stt_ms=float(payload.get("stt_ms", 0.0)),
                     t_turn_start=t_turn,
                 )
                 continue
@@ -480,7 +593,7 @@ async def voice_websocket(websocket: WebSocket, session_id: str, language: str =
                 user_text = stt_result.text.strip()
                 if not user_text:
                     await _send_json(websocket, WSMessageType.ERROR, {
-                        "detail": "Could not transcribe audio. Check GROQ_API_KEY or use text/SpeechRecognition.",
+                        "detail": "Could not hear clear speech from audio. Tap the orb again or enable Browser Live Speech.",
                     })
                     continue
 

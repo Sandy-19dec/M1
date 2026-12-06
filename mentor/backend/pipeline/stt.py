@@ -4,9 +4,7 @@ Mentor — Speech-to-Text (STT) Stage.
 Providers:
   1. Groq Whisper (`whisper-large-v3-turbo`) via async HTTP API (~200-300 ms)
   2. Local `faster-whisper` CPU fallback (when installed)
-  3. `SpeechRecognition` Google fallback for WAV when Groq key is unset (dev convenience)
-
-Also normalizes Hindi/English/Hinglish transcriptions consistently.
+  3. `SpeechRecognition` Google fallback for WAV when Groq key is unset
 """
 from __future__ import annotations
 import asyncio
@@ -24,7 +22,6 @@ from models.schemas import STTResult
 from utils.logger import get_logger
 
 log = get_logger(__name__)
-settings = get_settings()
 
 _GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
@@ -45,54 +42,53 @@ def _detect_audio_format(audio_bytes: bytes) -> tuple[str, str]:
 def normalize_transcript(text: str) -> str:
     """Normalize Unicode (NFC) and clean extraneous STT spacing for Hinglish/EN/HI."""
     normalized = unicodedata.normalize("NFC", text or "")
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    return normalized
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def has_valid_groq_stt() -> bool:
+    s = get_settings()
+    return bool(s.groq_api_key and not s.groq_api_key.startswith("gsk_...") and len(s.groq_api_key) > 12)
 
 
 async def transcribe(audio_bytes: bytes, language_hint: str = "en") -> STTResult:
-    """
-    Transcribe raw audio bytes (WAV, WebM, OGG, MP3) into normalized text.
-    """
+    """Transcribe raw audio bytes (WAV, WebM, OGG, MP3) into normalized text."""
     if not audio_bytes or len(audio_bytes) < 64:
         return STTResult(text="", language_detected=language_hint, duration_ms=0.0, provider="empty")
 
-    provider = settings.stt_provider.lower()
-    if provider == "groq" and settings.groq_api_key and not settings.groq_api_key.startswith("gsk_..."):
+    s = get_settings()
+    if s.stt_provider.lower() == "groq" and has_valid_groq_stt():
         res = await _transcribe_groq_http(audio_bytes, language_hint)
         if res.text:
             return res
 
-    # Fallback 1: faster-whisper (local CPU)
     try:
         return await _transcribe_faster_whisper(audio_bytes, language_hint)
     except Exception:
         pass
 
-    # Fallback 2: SpeechRecognition on WAV bytes (no API key needed)
     return await _transcribe_sr_fallback(audio_bytes, language_hint)
 
 
 async def _transcribe_groq_http(audio_bytes: bytes, language_hint: str) -> STTResult:
-    """Call Groq Whisper API directly over async httpx (no SDK version lock-in)."""
+    """Call Groq Whisper API directly over async httpx."""
+    s = get_settings()
     t0 = time.monotonic()
     filename, mime_type = _detect_audio_format(audio_bytes)
 
-    # For Hinglish code-switching, omit strict language lock when user chooses Hindi
-    # or pass prompt guidance so Whisper keeps natural Devanagari/Latin phrasing.
     prompt_hint = (
-        "Conversation may naturally mix English and Hindi (Hinglish)."
+        "Conversation may mix Hindi and English (Hinglish). Transcribe clearly."
         if language_hint == "hi"
-        else "Empathetic English or Hinglish speech."
+        else "Natural spoken English or Hinglish."
     )
     data: dict[str, str] = {
-        "model": settings.groq_stt_model,
+        "model": s.groq_stt_model,
         "response_format": "verbose_json",
         "prompt": prompt_hint,
     }
     if language_hint == "en":
         data["language"] = "en"
 
-    headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
+    headers = {"Authorization": f"Bearer {s.groq_api_key}"}
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -121,7 +117,7 @@ async def _transcribe_groq_http(audio_bytes: bytes, language_hint: str) -> STTRe
 
 
 async def _transcribe_faster_whisper(audio_bytes: bytes, language_hint: str) -> STTResult:
-    """Local Faster-Whisper CPU inference inside a worker thread."""
+    s = get_settings()
     t0 = time.monotonic()
     filename, _ = _detect_audio_format(audio_bytes)
     suffix = "." + filename.split(".")[-1]
@@ -133,7 +129,7 @@ async def _transcribe_faster_whisper(audio_bytes: bytes, language_hint: str) -> 
             tmp.write(audio_bytes)
             tmp_path = tmp.name
         try:
-            model = WhisperModel(settings.local_whisper_model, device="cpu", compute_type="int8")
+            model = WhisperModel(s.local_whisper_model, device="cpu", compute_type="int8")
             segments, _ = model.transcribe(tmp_path, language=language_hint)
             return " ".join(seg.text for seg in segments)
         finally:
@@ -142,7 +138,6 @@ async def _transcribe_faster_whisper(audio_bytes: bytes, language_hint: str) -> 
 
     text = normalize_transcript(await asyncio.to_thread(_run))
     duration_ms = (time.monotonic() - t0) * 1000
-    log.info("STT-FasterWhisper OK", extra={"duration_ms": round(duration_ms, 1)})
     return STTResult(
         text=text,
         language_detected=language_hint,
@@ -152,7 +147,7 @@ async def _transcribe_faster_whisper(audio_bytes: bytes, language_hint: str) -> 
 
 
 async def _transcribe_sr_fallback(audio_bytes: bytes, language_hint: str) -> STTResult:
-    """Best-effort WAV fallback via SpeechRecognition when neither Groq nor faster-whisper is active."""
+    """Best-effort WAV fallback via SpeechRecognition when Groq / faster-whisper are unavailable."""
     t0 = time.monotonic()
     filename, _ = _detect_audio_format(audio_bytes)
     if not filename.endswith(".wav"):

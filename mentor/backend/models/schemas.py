@@ -43,14 +43,10 @@ class WSMessageType(str, Enum):
     FEEDBACK_PROMPT = "feedback_prompt"
 
 
-# ---------------------------------------------------------------------------
-# REST Schemas
-# ---------------------------------------------------------------------------
-
 class SessionStartRequest(BaseModel):
     language: Language = Language.EN
-    raw_identity: str | None = None      # optional phone/email; immediately salted-hashed, never stored raw
-    hashed_identity: str | None = None   # optional pre-hashed identity from client
+    raw_identity: str | None = None
+    hashed_identity: str | None = None
 
 
 class SessionStartResponse(BaseModel):
@@ -78,18 +74,26 @@ class SessionEndRequest(BaseModel):
     session_id: str
 
 
-# ---------------------------------------------------------------------------
-# WebSocket Envelope
-# ---------------------------------------------------------------------------
+class SettingsUpdateRequest(BaseModel):
+    llm_provider: str | None = None
+    gemini_api_key: str | None = None
+    groq_api_key: str | None = None
+    openai_api_key: str | None = None
+    ollama_url: str | None = None
+    ollama_model: str | None = None
+
+
+class AutomationCheckinRequest(BaseModel):
+    morning_time: str = "09:00"
+    evening_time: str = "21:30"
+    enabled: bool = True
+    language: Language = Language.EN
+
 
 class WSMessage(BaseModel):
     type: WSMessageType
     payload: dict = Field(default_factory=dict)
 
-
-# ---------------------------------------------------------------------------
-# Pipeline Internal Types
-# ---------------------------------------------------------------------------
 
 class STTResult(BaseModel):
     text: str
@@ -109,7 +113,7 @@ class EmotionResult(BaseModel):
 class SafetyResult(BaseModel):
     is_crisis: bool = False
     matched_pattern: str | None = None
-    trigger_source: str | None = None  # "regex" | "intent_classifier" | None
+    trigger_source: str | None = None
     confidence: float = 0.0
     duration_ms: float = 0.0
 

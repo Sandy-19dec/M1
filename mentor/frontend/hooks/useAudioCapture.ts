@@ -1,19 +1,29 @@
 /**
- * Mentor — 16kHz Mono PCM16 WAV Audio Capture Hook.
+ * Mentor — Dual Audio & Live Speech Recognition Hook.
  *
- * Captures clean self-contained RIFF WAV buffers per utterance so Whisper never
- * fails on headerless WebM/Opus chunks. Supports both Tap-to-Talk and Hands-Free VAD.
+ * 1. Uses Browser Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`)
+ *    for instant live voice transcription on Laptop & Mobile without requiring API keys.
+ * 2. Fixes Web Audio API WAV capture with silent GainNode(gain=0) (no speaker echo)
+ *    and adaptive noise-floor VAD when Whisper WAV mode is used.
  */
 import { useCallback, useRef, useState } from 'react'
 
-export type VoiceCaptureMode = 'tap' | 'vad'
+export type VoiceCaptureMode = 'auto_loop' | 'tap'
 
 export interface AudioCaptureHook {
   isRecording: boolean
   hasPermission: boolean | null
   volume: number
-  startTurn: (mode: VoiceCaptureMode, onUtterance: (wav: ArrayBuffer) => void) => Promise<void>
-  finishTurn: () => void
+  interimText: string
+  browserSpeechSupported: boolean
+  startSpeechTurn: (
+    lang: 'en' | 'hi',
+    onFinalTranscript: (text: string) => void,
+    onFallbackWav: () => void
+  ) => boolean
+  stopSpeechTurn: () => void
+  startWavTurn: (autoEndOnSilence: boolean, onUtterance: (wav: ArrayBuffer) => void) => Promise<void>
+  finishWavTurn: () => void
   stopAll: () => void
 }
 
@@ -55,44 +65,140 @@ export function useAudioCapture(): AudioCaptureHook {
   const audioCtxRef = useRef<AudioContext | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const processorRef = useRef<ScriptProcessorNode | null>(null)
+  const gainRef = useRef<GainNode | null>(null)
   const chunksRef = useRef<Float32Array[]>([])
-  const activeRef = useRef(false)
-  const callbackRef = useRef<((wav: ArrayBuffer) => void) | null>(null)
+  const activeWavRef = useRef(false)
+  const wavCallbackRef = useRef<((wav: ArrayBuffer) => void) | null>(null)
   const speechSeenRef = useRef(false)
   const silenceStartRef = useRef<number | null>(null)
+  const noiseFloorRef = useRef(0.01)
+  const calibFramesRef = useRef(0)
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const recRef = useRef<any>(null)
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const finalAccRef = useRef('')
 
   const [isRecording, setIsRecording] = useState(false)
   const [hasPermission, setHasPermission] = useState<boolean | null>(null)
   const [volume, setVolume] = useState(0)
+  const [interimText, setInterimText] = useState('')
 
-  const finishTurn = useCallback(() => {
-    if (!activeRef.current) return
-    activeRef.current = false
+  const SpeechRec =
+    typeof window !== 'undefined'
+      ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition || null)
+      : null
+
+  const stopSpeechTurn = useCallback(() => {
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current)
+    if (recRef.current) {
+      try {
+        recRef.current.onend = null
+        recRef.current.stop()
+      } catch {}
+      recRef.current = null
+    }
+    setIsRecording(false)
+    setInterimText('')
+  }, [])
+
+  const startSpeechTurn = useCallback(
+    (
+      lang: 'en' | 'hi',
+      onFinalTranscript: (text: string) => void,
+      onFallbackWav: () => void
+    ): boolean => {
+      if (!SpeechRec) return false
+      stopSpeechTurn()
+      finalAccRef.current = ''
+
+      const rec = new SpeechRec()
+      rec.lang = lang === 'hi' ? 'hi-IN' : 'en-IN'
+      rec.interimResults = true
+      rec.continuous = true
+
+      rec.onstart = () => {
+        setHasPermission(true)
+        setIsRecording(true)
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      rec.onresult = (event: any) => {
+        let finals = ''
+        let interim = ''
+        for (let i = 0; i < event.results.length; i++) {
+          const r = event.results[i]
+          if (r.isFinal) finals += r[0].transcript + ' '
+          else interim += r[0].transcript
+        }
+        finalAccRef.current = finals.trim()
+        const combined = `${finalAccRef.current} ${interim}`.trim()
+        setInterimText(combined)
+
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current)
+        if (combined) {
+          silenceTimerRef.current = setTimeout(() => {
+            const committed = (finalAccRef.current || combined).trim()
+            stopSpeechTurn()
+            if (committed) onFinalTranscript(committed)
+          }, 1200)
+        }
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      rec.onerror = (e: any) => {
+        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+          setHasPermission(false)
+          stopSpeechTurn()
+        } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+          stopSpeechTurn()
+          onFallbackWav()
+        }
+      }
+
+      rec.onend = () => {
+        setIsRecording(false)
+      }
+
+      recRef.current = rec
+      try {
+        rec.start()
+        return true
+      } catch {
+        return false
+      }
+    },
+    [SpeechRec, stopSpeechTurn]
+  )
+
+  const finishWavTurn = useCallback(() => {
+    if (!activeWavRef.current) return
+    activeWavRef.current = false
     setIsRecording(false)
     setVolume(0)
 
-    if (processorRef.current) {
-      processorRef.current.disconnect()
-      processorRef.current = null
-    }
+    processorRef.current?.disconnect()
+    processorRef.current = null
+    gainRef.current?.disconnect()
+    gainRef.current = null
 
     const totalLen = chunksRef.current.reduce((acc, c) => acc + c.length, 0)
     const ctx = audioCtxRef.current
-    if (totalLen >= 2000 && ctx && callbackRef.current) {
+    if (totalLen >= 2000 && ctx && wavCallbackRef.current) {
       const merged = new Float32Array(totalLen)
       let pos = 0
       for (const c of chunksRef.current) {
         merged.set(c, pos)
         pos += c.length
       }
-      const wav = encodeWav16k(merged, ctx.sampleRate)
-      callbackRef.current(wav)
+      wavCallbackRef.current(encodeWav16k(merged, ctx.sampleRate))
     }
     chunksRef.current = []
   }, [])
 
-  const startTurn = useCallback(
-    async (mode: VoiceCaptureMode, onUtterance: (wav: ArrayBuffer) => void) => {
+  const startWavTurn = useCallback(
+    async (autoEndOnSilence: boolean, onUtterance: (wav: ArrayBuffer) => void) => {
       try {
         if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
           audioCtxRef.current = new AudioContext()
@@ -106,24 +212,29 @@ export function useAudioCapture(): AudioCaptureHook {
               channelCount: 1,
               echoCancellation: true,
               noiseSuppression: true,
+              autoGainControl: true,
             },
           })
         }
         setHasPermission(true)
-
         chunksRef.current = []
         speechSeenRef.current = false
         silenceStartRef.current = null
-        callbackRef.current = onUtterance
-        activeRef.current = true
+        noiseFloorRef.current = 0.01
+        calibFramesRef.current = 0
+        wavCallbackRef.current = onUtterance
+        activeWavRef.current = true
         setIsRecording(true)
 
         const source = audioCtxRef.current.createMediaStreamSource(streamRef.current)
         const processor = audioCtxRef.current.createScriptProcessor(4096, 1, 1)
+        const silentGain = audioCtxRef.current.createGain()
+        silentGain.gain.value = 0
         processorRef.current = processor
+        gainRef.current = silentGain
 
         processor.onaudioprocess = (e) => {
-          if (!activeRef.current) return
+          if (!activeWavRef.current) return
           const input = e.inputBuffer.getChannelData(0)
           chunksRef.current.push(new Float32Array(input))
 
@@ -132,41 +243,61 @@ export function useAudioCapture(): AudioCaptureHook {
           const rms = Math.sqrt(sum / input.length)
           setVolume(Math.min(1, rms * 8))
 
-          if (mode === 'vad') {
-            if (rms > 0.018) {
+          if (calibFramesRef.current < 4) {
+            noiseFloorRef.current =
+              (noiseFloorRef.current * calibFramesRef.current + rms) /
+              (calibFramesRef.current + 1)
+            calibFramesRef.current += 1
+          } else if (autoEndOnSilence) {
+            const thresh = Math.max(0.012, noiseFloorRef.current * 2.5)
+            if (rms > thresh) {
               speechSeenRef.current = true
               silenceStartRef.current = null
             } else if (speechSeenRef.current) {
               if (silenceStartRef.current === null) {
                 silenceStartRef.current = performance.now()
-              } else if (performance.now() - silenceStartRef.current > 1250) {
-                finishTurn()
+              } else if (performance.now() - silenceStartRef.current > 1150) {
+                finishWavTurn()
               }
             }
           }
         }
 
         source.connect(processor)
-        processor.connect(audioCtxRef.current.destination)
-      } catch (err) {
+        processor.connect(silentGain)
+        silentGain.connect(audioCtxRef.current.destination)
+      } catch {
         setHasPermission(false)
         setIsRecording(false)
-        console.error('[Mentor] Microphone error:', err)
       }
     },
-    [finishTurn]
+    [finishWavTurn]
   )
 
   const stopAll = useCallback(() => {
-    activeRef.current = false
+    stopSpeechTurn()
+    activeWavRef.current = false
     setIsRecording(false)
     setVolume(0)
     processorRef.current?.disconnect()
     processorRef.current = null
+    gainRef.current?.disconnect()
+    gainRef.current = null
     streamRef.current?.getTracks().forEach((t) => t.stop())
     streamRef.current = null
     chunksRef.current = []
-  }, [])
+  }, [stopSpeechTurn])
 
-  return { isRecording, hasPermission, volume, startTurn, finishTurn, stopAll }
+  return {
+    isRecording,
+    hasPermission,
+    volume,
+    interimText,
+    browserSpeechSupported: !!SpeechRec,
+    startSpeechTurn,
+    stopSpeechTurn,
+    startWavTurn,
+    finishWavTurn,
+    stopAll,
+  }
 }

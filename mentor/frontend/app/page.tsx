@@ -1,23 +1,44 @@
 /**
- * Mentor — Main Bilingual Voice-Orb Companion Page.
+ * Mentor — Main Bilingual Laptop & Mobile Voice-Orb Page.
  */
 'use client'
 import { useState, useCallback, useEffect, FormEvent } from 'react'
 import { motion } from 'framer-motion'
-import { ShieldCheck, Send, PhoneOff } from 'lucide-react'
+import { ShieldCheck, Send, PhoneOff, Sparkles } from 'lucide-react'
 import { VoiceOrb } from '@/components/VoiceOrb'
 import { TranscriptBubble } from '@/components/TranscriptBubble'
 import { CrisisModal } from '@/components/CrisisModal'
 import { FeedbackPrompt } from '@/components/FeedbackPrompt'
 import { useWebSocket } from '@/hooks/useWebSocket'
-import { useAudioCapture, VoiceCaptureMode } from '@/hooks/useAudioCapture'
+import { useAudioCapture } from '@/hooks/useAudioCapture'
 import { startSession, endSessionApi, submitFeedback, buildWsUrl } from '@/lib/api'
 
 type Language = 'en' | 'hi'
 
+const GUIDED_ROUTINES = [
+  {
+    id: 'calm_478',
+    label: '4-7-8 Stress Reset',
+    en: 'Guide me through a quick 4-7-8 breathing exercise to calm down right now.',
+    hi: 'Abhi mujhe shant karne ke liye ek quick 4-7-8 breathing exercise guide karo.',
+  },
+  {
+    id: 'ground_54321',
+    label: '5-4-3-2-1 Grounding',
+    en: 'Help me do a 5-4-3-2-1 grounding exercise because my mind is racing.',
+    hi: 'Mera dimaag bahut tez chal raha hai, mujhe 5-4-3-2-1 grounding karao.',
+  },
+  {
+    id: 'morning',
+    label: 'Morning Check-In',
+    en: 'Let us do a 1-minute morning emotional check-in and set one gentle priority for today.',
+    hi: 'Chaliye aaj subah ka 1-minute check-in karte hain aur ek gentle priority set karte hain.',
+  },
+]
+
 export default function MentorPage() {
   const [language, setLanguage] = useState<Language>('en')
-  const [voiceMode, setVoiceMode] = useState<VoiceCaptureMode>('tap')
+  const [autoLoop, setAutoLoop] = useState(true)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [showFeedback, setShowFeedback] = useState(false)
   const [crisisModalOpen, setCrisisModalOpen] = useState(false)
@@ -27,22 +48,40 @@ export default function MentorPage() {
   const audio = useAudioCapture()
 
   useEffect(() => {
-    if (ws.isCrisis) setCrisisModalOpen(true)
-  }, [ws.isCrisis])
+    if (ws.isCrisis) {
+      audio.stopAll()
+      setCrisisModalOpen(true)
+    }
+  }, [ws.isCrisis, audio])
 
-  // Auto-arm VAD listening after agent finishes speaking when in Hands-Free mode
+  const beginListeningTurn = useCallback(async () => {
+    if (ws.isCrisis) return
+    ws.setOrbState('listening')
+    const startedSpeech = audio.startSpeechTurn(
+      language,
+      (spokenText) => ws.sendTextTurn(spokenText),
+      () => audio.startWavTurn(autoLoop, (wav) => ws.sendAudioTurn(wav))
+    )
+    if (!startedSpeech) {
+      await audio.startWavTurn(autoLoop, (wav) => ws.sendAudioTurn(wav))
+    }
+  }, [audio, ws, language, autoLoop])
+
   useEffect(() => {
     if (
-      voiceMode === 'vad' &&
+      autoLoop &&
       ws.isConnected &&
       ws.orbState === 'idle' &&
       !audio.isRecording &&
-      !ws.isCrisis
+      !ws.isCrisis &&
+      ws.agentText
     ) {
-      ws.setOrbState('listening')
-      audio.startTurn('vad', (wav) => ws.sendAudioTurn(wav))
+      const timer = setTimeout(() => {
+        beginListeningTurn()
+      }, 300)
+      return () => clearTimeout(timer)
     }
-  }, [voiceMode, ws, audio])
+  }, [autoLoop, ws.isConnected, ws.orbState, ws.agentText, ws.isCrisis, audio.isRecording, beginListeningTurn])
 
   const ensureSessionConnected = useCallback(async (): Promise<string> => {
     if (sessionId && ws.isConnected) return sessionId
@@ -54,26 +93,20 @@ export default function MentorPage() {
   }, [sessionId, language, ws])
 
   const handleOrbClick = useCallback(async () => {
-    try {
-      await ensureSessionConnected()
-      if (audio.isRecording) {
-        audio.finishTurn()
-      } else {
-        ws.setOrbState('listening')
-        await audio.startTurn(voiceMode, (wav) => ws.sendAudioTurn(wav))
-      }
-    } catch (err) {
-      console.error('Failed to start voice turn:', err)
+    await ensureSessionConnected()
+    if (audio.isRecording) {
+      audio.stopSpeechTurn()
+      audio.finishWavTurn()
+    } else {
+      await beginListeningTurn()
     }
-  }, [ensureSessionConnected, audio, ws, voiceMode])
+  }, [ensureSessionConnected, audio, beginListeningTurn])
 
   const handleEndSession = useCallback(async () => {
     audio.stopAll()
     ws.sendSessionEnd()
     ws.disconnect()
-    if (sessionId) {
-      await endSessionApi(sessionId)
-    }
+    if (sessionId) await endSessionApi(sessionId)
     setShowFeedback(true)
   }, [audio, ws, sessionId])
 
@@ -83,18 +116,26 @@ export default function MentorPage() {
       const clean = textDraft.trim()
       if (!clean) return
       setTextDraft('')
+      audio.stopSpeechTurn()
       await ensureSessionConnected()
       ws.sendTextTurn(clean)
     },
-    [textDraft, ensureSessionConnected, ws]
+    [textDraft, audio, ensureSessionConnected, ws]
+  )
+
+  const handleRoutine = useCallback(
+    async (prompt: string) => {
+      audio.stopSpeechTurn()
+      await ensureSessionConnected()
+      ws.sendTextTurn(prompt)
+    },
+    [audio, ensureSessionConnected, ws]
   )
 
   const handleLanguageChange = useCallback(
     (lang: Language) => {
       setLanguage(lang)
-      if (ws.isConnected) {
-        ws.setLanguage(lang)
-      }
+      if (ws.isConnected) ws.setLanguage(lang)
     },
     [ws]
   )
@@ -113,25 +154,24 @@ export default function MentorPage() {
   const displayOrbState = audio.isRecording ? 'listening' : ws.orbState
 
   return (
-    <main className="relative flex flex-col items-center justify-between min-h-screen py-6 px-4 overflow-y-auto">
+    <main className="relative flex flex-col items-center justify-between min-h-[100dvh] py-4 px-4 overflow-y-auto">
       <div
         className="pointer-events-none absolute inset-0"
         style={{
           background:
-            'radial-gradient(ellipse 60% 50% at 50% 50%, rgba(124,106,247,0.09) 0%, transparent 70%)',
+            'radial-gradient(ellipse 65% 50% at 50% 45%, rgba(124,106,247,0.1) 0%, transparent 70%)',
         }}
       />
 
-      {/* Top Navigation & Privacy Controls */}
       <header className="relative z-10 w-full max-w-4xl flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold text-mentor-text tracking-tight">Mentor</h1>
-          <p className="text-mentor-muted text-xs">Bilingual Emotion-Aware Voice Companion</p>
+          <h1 className="text-xl sm:text-2xl font-semibold text-mentor-text tracking-tight">Mentor</h1>
+          <p className="text-mentor-muted text-xs">Laptop &amp; Mobile Emotion-Aware Voice Companion</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-3 py-1.5 rounded-full">
-            <ShieldCheck size={14} /> Zero-Knowledge Ephemeral Mode
+            <ShieldCheck size={14} /> Zero-Knowledge RAM
           </span>
 
           <div className="flex items-center gap-1 bg-mentor-surface border border-mentor-border rounded-xl p-1">
@@ -145,31 +185,25 @@ export default function MentorPage() {
                     : 'text-mentor-muted hover:text-mentor-text'
                 }`}
               >
-                {lang === 'en' ? 'English' : 'Hindi / Hinglish'}
+                {lang === 'en' ? 'EN' : 'HI / Hinglish'}
               </button>
             ))}
           </div>
 
-          <div className="flex items-center gap-1 bg-mentor-surface border border-mentor-border rounded-xl p-1">
-            {(['tap', 'vad'] as VoiceCaptureMode[]).map((mode) => (
-              <button
-                key={mode}
-                onClick={() => setVoiceMode(mode)}
-                className={`px-3 py-1 rounded-lg text-xs font-medium transition-all ${
-                  voiceMode === mode
-                    ? 'bg-mentor-accent text-white'
-                    : 'text-mentor-muted hover:text-mentor-text'
-                }`}
-              >
-                {mode === 'tap' ? 'Tap Turn' : 'Hands-Free VAD'}
-              </button>
-            ))}
-          </div>
+          <button
+            onClick={() => setAutoLoop((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
+              autoLoop
+                ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10'
+                : 'border-mentor-border text-mentor-muted bg-mentor-surface'
+            }`}
+          >
+            Auto-Loop: {autoLoop ? 'ON' : 'OFF'}
+          </button>
         </div>
       </header>
 
-      {/* Center Stage */}
-      <section className="relative z-10 flex flex-col items-center gap-7 w-full max-w-xl my-auto py-6">
+      <section className="relative z-10 flex flex-col items-center gap-5 w-full max-w-xl my-auto py-4">
         <VoiceOrb
           state={displayOrbState}
           volume={audio.volume}
@@ -177,11 +211,30 @@ export default function MentorPage() {
           disabled={audio.hasPermission === false}
         />
 
-        {audio.hasPermission === false && (
-          <p className="text-red-400 text-xs text-center">
-            Microphone access denied — you can still type below or enable mic permissions.
+        {audio.interimText && (
+          <p className="text-mentor-accent-light text-xs italic text-center">
+            Hearing: &ldquo;{audio.interimText}&rdquo;
           </p>
         )}
+
+        {audio.hasPermission === false && (
+          <p className="text-red-400 text-xs text-center">
+            Microphone blocked — use HTTPS on mobile or type below.
+          </p>
+        )}
+
+        <div className="w-full flex gap-2 overflow-x-auto pb-1">
+          {GUIDED_ROUTINES.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => handleRoutine(language === 'hi' ? r.hi : r.en)}
+              className="shrink-0 inline-flex items-center gap-1.5 text-xs bg-mentor-surface border border-mentor-border hover:border-mentor-accent text-mentor-text px-3 py-1.5 rounded-full"
+            >
+              <Sparkles size={12} className="text-mentor-accent-light" />
+              {r.label}
+            </button>
+          ))}
+        </div>
 
         <TranscriptBubble
           userText={ws.transcript}
@@ -197,21 +250,20 @@ export default function MentorPage() {
             <span>Emotion: {ws.latency.emotion_ms.toFixed(1)}ms</span>
             <span>LLM TTFT: {Math.round(ws.latency.llm_ttft_ms)}ms</span>
             <span className="text-mentor-text font-medium">
-              First Audio: {Math.round(ws.latency.e2e_first_audio_ms)}ms
+              Total: {Math.round(ws.latency.total_ms)}ms
             </span>
           </div>
         )}
 
         <FeedbackPrompt isVisible={showFeedback} onFeedback={handleFeedback} />
 
-        {/* Text fallback / quick demo input */}
         <form onSubmit={handleTextSubmit} className="w-full flex items-center gap-2">
           <input
             type="text"
             value={textDraft}
             onChange={(e) => setTextDraft(e.target.value)}
-            placeholder="Or type here in English, Hindi, or Hinglish…"
-            className="flex-1 bg-mentor-surface border border-mentor-border rounded-xl px-4 py-2.5 text-sm text-mentor-text placeholder:text-mentor-muted focus:outline-none focus:border-mentor-accent"
+            placeholder="Speak via orb or type in English, Hindi, Hinglish…"
+            className="flex-1 min-w-0 bg-mentor-surface border border-mentor-border rounded-xl px-4 py-2.5 text-sm text-mentor-text placeholder:text-mentor-muted focus:outline-none focus:border-mentor-accent"
           />
           <button
             type="submit"

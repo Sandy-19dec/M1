@@ -1,17 +1,17 @@
 """
 Mentor — Empathetic Reasoning Engine (LLM).
 
-Streams responses token-by-token from:
-  1. Gemini 2.5 Flash (async SSE over httpx or google-generativeai)
-  2. Groq Llama-3.3-70b-versatile (async SSE over httpx)
-  3. Bilingual Reflective Fallback (when API keys are unconfigured — local dev/testing)
-
-Buffers tokens until sentence boundaries (. ? ! ।) and yields complete
-sentences immediately so TTS synthesis begins after the very first sentence.
+Provider priority (auto-falls back cleanly if any model fails):
+  1. Configured cloud LLM (Gemini 2.5 Flash / 2.0 Flash, Groq Llama 3.3, OpenAI)
+  2. Local Ollama (auto-detected on http://localhost:11434 if running)
+  3. Context-Aware Bilingual Reasoning Fallback (parses topic, intent, script,
+     and conversation history so Mentor gives directly relevant answers & coping
+     guidance even completely offline with zero API keys).
 """
 from __future__ import annotations
 import json
 import re
+import time
 from typing import AsyncGenerator
 
 import httpx
@@ -21,24 +21,26 @@ from models.schemas import EmotionLabel, EmotionResult, Language
 from utils.logger import get_logger
 
 log = get_logger(__name__)
-settings = get_settings()
 
 _SYSTEM_PROMPT_TEMPLATE = """\
-You are Mentor, a warm, non-diagnostic emotional-support companion.
-Your purpose is to help the user identify, name, and understand their feelings
-through empathetic validation and open-ended reflective questions.
+You are Mentor, a warm, empathetic, non-diagnostic emotional-support companion.
+Your purpose is to genuinely understand what the user just said, answer their
+questions directly and helpfully, and gently guide them toward emotional clarity.
 
 Strict rules:
-1. NEVER diagnose conditions, prescribe treatments, or offer medical/psychiatric advice.
-2. NEVER lecture or tell the user what decisions to make.
-3. Ask ONE gentle, open-ended reflective question per response.
-4. Keep responses concise (2-3 short sentences maximum) for natural voice conversation.
-5. Match the user's language ({language_name}); if they speak Hinglish (Hindi+English mix), respond naturally in warm Hinglish.
+1. NEVER diagnose psychiatric disorders, prescribe medication, or claim clinical authority.
+2. Actually respond to what the user specifically asked or shared (e.g., if they ask for
+   a breathing exercise, sleep tips, interview calming strategies, or advice on overthinking,
+   give a clear, practical, compassionate answer right away).
+3. Keep responses concise (2-4 clear sentences) so voice playback sounds natural and fast.
+4. End with ONE thoughtful, tailored follow-up question when appropriate (unless they just said thanks/bye).
+5. Match the user's language and script ({language_name}):
+   - If the user writes/speaks Hinglish (Hindi in Latin letters), reply naturally in warm Hinglish.
+   - If Devanagari Hindi, reply in natural conversational Hindi.
+   - If English, reply in warm clear English.
 6. Detected emotional context: {emotion_label} (confidence: {emotion_confidence:.0%}).
-   Let this guide your warmth and pacing without mechanically stating the label back.
 """
 
-# Splits on sentence-ending punctuation (. ? ! and Devanagari purna viram ।) followed by whitespace
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.?!।])\s+")
 
 
@@ -52,11 +54,63 @@ def _build_system_prompt(language: Language, emotion: EmotionResult) -> str:
 
 
 def _has_valid_gemini_key() -> bool:
-    return bool(settings.gemini_api_key and not settings.gemini_api_key.startswith("AI..."))
+    s = get_settings()
+    return bool(s.gemini_api_key and not s.gemini_api_key.startswith("AI...") and len(s.gemini_api_key) > 12)
 
 
 def _has_valid_groq_key() -> bool:
-    return bool(settings.groq_api_key and not settings.groq_api_key.startswith("gsk_..."))
+    s = get_settings()
+    return bool(s.groq_api_key and not s.groq_api_key.startswith("gsk_...") and len(s.groq_api_key) > 12)
+
+
+def _has_valid_openai_key() -> bool:
+    s = get_settings()
+    return bool(s.openai_api_key and not s.openai_api_key.startswith("sk-...") and len(s.openai_api_key) > 12)
+
+
+async def detect_active_llm_name() -> str:
+    """Return human-readable name of the currently active reasoning brain."""
+    s = get_settings()
+    if s.llm_provider.lower() == "gemini" and _has_valid_gemini_key():
+        return f"Gemini ({s.gemini_model})"
+    if _has_valid_groq_key():
+        return f"Groq ({s.groq_llm_model})"
+    if _has_valid_gemini_key():
+        return f"Gemini ({s.gemini_model})"
+    if _has_valid_openai_key():
+        return f"OpenAI ({s.openai_model})"
+    if await _is_ollama_alive():
+        return f"Local Ollama ({s.ollama_model})"
+    return "Local Context-Aware Engine (Offline Mode)"
+
+
+_OLLAMA_CACHE: tuple[bool, float] = (False, 0.0)
+
+
+async def _is_ollama_alive() -> bool:
+    global _OLLAMA_CACHE
+    s = get_settings()
+    if not s.ollama_url:
+        return False
+    now = time.monotonic()
+    cached_ok, checked_at = _OLLAMA_CACHE
+    if now - checked_at < 60.0:
+        return cached_ok
+    try:
+        async with httpx.AsyncClient(timeout=0.2) as client:
+            resp = await client.get(f"{s.ollama_url.rstrip('/')}/api/tags")
+            ok = resp.status_code == 200
+            _OLLAMA_CACHE = (ok, now)
+            return ok
+    except Exception:
+        _OLLAMA_CACHE = (False, now)
+        return False
+
+
+def _split_completed_sentences(buffer: str) -> tuple[list[str], str]:
+    parts = _SENTENCE_BOUNDARY.split(buffer)
+    ready = [p.strip() for p in parts[:-1] if p.strip()]
+    return ready, parts[-1]
 
 
 async def stream_response(
@@ -65,44 +119,55 @@ async def stream_response(
     language: Language,
     emotion: EmotionResult,
 ) -> AsyncGenerator[str, None]:
-    """
-    Stream LLM response sentence-by-sentence for low-latency TTS pipelining.
-    """
+    """Stream LLM response sentence-by-sentence across available providers."""
+    s = get_settings()
     system_prompt = _build_system_prompt(language, emotion)
-    provider = settings.llm_provider.lower()
+    provider = s.llm_provider.lower()
 
-    if provider == "gemini" and _has_valid_gemini_key():
-        async for sentence in _stream_gemini_sse(user_text, conversation_history, system_prompt, language, emotion):
-            yield sentence
-        return
+    providers_to_try: list[str] = []
+    if provider == "gemini":
+        providers_to_try = ["gemini", "groq", "openai", "ollama"]
+    elif provider == "groq":
+        providers_to_try = ["groq", "gemini", "openai", "ollama"]
+    elif provider == "ollama":
+        providers_to_try = ["ollama", "gemini", "groq", "openai"]
+    else:
+        providers_to_try = ["gemini", "groq", "openai", "ollama"]
 
-    if _has_valid_groq_key():
-        async for sentence in _stream_groq_sse(user_text, conversation_history, system_prompt, language, emotion):
-            yield sentence
-        return
+    for p in providers_to_try:
+        if p == "gemini" and _has_valid_gemini_key():
+            async for snt in _stream_gemini_with_models(user_text, conversation_history, system_prompt):
+                yield snt
+            return
+        if p == "groq" and _has_valid_groq_key():
+            async for snt in _stream_groq_sse(user_text, conversation_history, system_prompt):
+                yield snt
+            return
+        if p == "openai" and _has_valid_openai_key():
+            async for snt in _stream_openai_sse(user_text, conversation_history, system_prompt):
+                yield snt
+            return
+        if p == "ollama" and await _is_ollama_alive():
+            async for snt in _stream_ollama(user_text, conversation_history, system_prompt):
+                yield snt
+            return
 
-    if _has_valid_gemini_key():
-        async for sentence in _stream_gemini_sse(user_text, conversation_history, system_prompt, language, emotion):
-            yield sentence
-        return
-
-    # Local offline / unconfigured API key reflective fallback
-    for sentence in _reflective_fallback(user_text, language, emotion):
+    # Guaranteed smart local fallback when offline / no API key configured
+    for sentence in _smart_local_responder(user_text, conversation_history, language, emotion):
         yield sentence
 
 
-async def _stream_gemini_sse(
+async def _stream_gemini_with_models(
     user_text: str,
     conversation_history: list[dict[str, str]],
     system_prompt: str,
-    language: Language,
-    emotion: EmotionResult,
 ) -> AsyncGenerator[str, None]:
-    """Stream tokens directly from Gemini REST SSE endpoint."""
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:streamGenerateContent?alt=sse&key={settings.gemini_api_key}"
-    )
+    """Try configured Gemini model and auto-fallback to stable Flash variants on HTTP error."""
+    s = get_settings()
+    candidates = []
+    for m in [s.gemini_model, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]:
+        if m and m not in candidates:
+            candidates.append(m)
 
     contents = []
     for m in conversation_history:
@@ -114,46 +179,96 @@ async def _stream_gemini_sse(
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "generationConfig": {
-            "maxOutputTokens": settings.max_tokens,
-            "temperature": 0.75,
+            "maxOutputTokens": s.max_tokens,
+            "temperature": 0.7,
         },
     }
 
-    buffer = ""
-    emitted_any = False
-    try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            async with client.stream("POST", url, json=payload) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data:"):
+    for model_name in candidates:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:streamGenerateContent?alt=sse&key={s.gemini_api_key}"
+        )
+        buffer = ""
+        emitted = False
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    if resp.status_code >= 400:
+                        log.warning("Gemini model failed", extra={"model": model_name, "status": resp.status_code})
                         continue
-                    raw_json = line[5:].strip()
-                    if not raw_json or raw_json == "[DONE]":
-                        continue
-                    data = json.loads(raw_json)
-                    candidates = data.get("candidates", [])
-                    if not candidates:
-                        continue
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    token = "".join(p.get("text", "") for p in parts)
-                    if not token:
-                        continue
-                    buffer += token
-                    sentences = _SENTENCE_BOUNDARY.split(buffer)
-                    for sentence in sentences[:-1]:
-                        s = sentence.strip()
-                        if s:
-                            emitted_any = True
-                            yield s
-                    buffer = sentences[-1]
-    except Exception as exc:
-        log.error("Gemini SSE error", extra={"error": str(exc)})
-        if not emitted_any:
-            for s in _reflective_fallback(user_text, language, emotion):
-                yield s
-        return
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw_json = line[5:].strip()
+                        if not raw_json or raw_json == "[DONE]":
+                            continue
+                        data = json.loads(raw_json)
+                        cands = data.get("candidates", [])
+                        if not cands:
+                            continue
+                        parts = cands[0].get("content", {}).get("parts", [])
+                        # Filter out internal thought traces (Gemini 2.5 thinking models)
+                        token = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                        if not token:
+                            continue
+                        buffer += token
+                        ready, buffer = _split_completed_sentences(buffer)
+                        for snt in ready:
+                            emitted = True
+                            yield snt
+            if buffer.strip():
+                emitted = True
+                yield buffer.strip()
+            if emitted:
+                return
+        except Exception as exc:
+            log.warning("Gemini stream exception", extra={"model": model_name, "error": str(exc)})
+            if emitted:
+                return
 
+
+async def _stream_openai_compat(
+    url: str,
+    api_key: str,
+    model: str,
+    user_text: str,
+    conversation_history: list[dict[str, str]],
+    system_prompt: str,
+) -> AsyncGenerator[str, None]:
+    s = get_settings()
+    messages = [{"role": "system", "content": system_prompt}]
+    for m in conversation_history:
+        messages.append({"role": m["role"], "content": m["content"]})
+    messages.append({"role": "user", "content": user_text})
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": s.max_tokens,
+        "temperature": 0.7,
+        "stream": True,
+    }
+    buffer = ""
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        async with client.stream("POST", url, headers=headers, json=payload) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw_json = line[5:].strip()
+                if not raw_json or raw_json == "[DONE]":
+                    continue
+                data = json.loads(raw_json)
+                delta = data.get("choices", [{}])[0].get("delta", {})
+                token = delta.get("content") or ""
+                if not token:
+                    continue
+                buffer += token
+                ready, buffer = _split_completed_sentences(buffer)
+                for snt in ready:
+                    yield snt
     if buffer.strip():
         yield buffer.strip()
 
@@ -162,143 +277,299 @@ async def _stream_groq_sse(
     user_text: str,
     conversation_history: list[dict[str, str]],
     system_prompt: str,
-    language: Language,
-    emotion: EmotionResult,
 ) -> AsyncGenerator[str, None]:
-    """Stream tokens from Groq OpenAI-compatible Chat Completions SSE."""
-    url = "https://api.groq.com/openai/v1/chat/completions"
+    s = get_settings()
+    for model in [s.groq_llm_model, "llama-3.1-8b-instant"]:
+        emitted = False
+        try:
+            async for snt in _stream_openai_compat(
+                "https://api.groq.com/openai/v1/chat/completions",
+                s.groq_api_key,
+                model,
+                user_text,
+                conversation_history,
+                system_prompt,
+            ):
+                emitted = True
+                yield snt
+            if emitted:
+                return
+        except Exception as exc:
+            log.warning("Groq stream exception", extra={"model": model, "error": str(exc)})
+
+
+async def _stream_openai_sse(
+    user_text: str,
+    conversation_history: list[dict[str, str]],
+    system_prompt: str,
+) -> AsyncGenerator[str, None]:
+    s = get_settings()
+    try:
+        async for snt in _stream_openai_compat(
+            "https://api.openai.com/v1/chat/completions",
+            s.openai_api_key,
+            s.openai_model,
+            user_text,
+            conversation_history,
+            system_prompt,
+        ):
+            yield snt
+    except Exception as exc:
+        log.warning("OpenAI stream exception", extra={"error": str(exc)})
+
+
+async def _stream_ollama(
+    user_text: str,
+    conversation_history: list[dict[str, str]],
+    system_prompt: str,
+) -> AsyncGenerator[str, None]:
+    s = get_settings()
     messages = [{"role": "system", "content": system_prompt}]
     for m in conversation_history:
         messages.append({"role": m["role"], "content": m["content"]})
     messages.append({"role": "user", "content": user_text})
 
-    headers = {"Authorization": f"Bearer {settings.groq_api_key}"}
-    payload = {
-        "model": settings.groq_llm_model,
-        "messages": messages,
-        "max_tokens": settings.max_tokens,
-        "temperature": 0.75,
-        "stream": True,
-    }
-
+    url = f"{s.ollama_url.rstrip('/')}/api/chat"
+    payload = {"model": s.ollama_model, "messages": messages, "stream": True}
     buffer = ""
-    emitted_any = False
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            async with client.stream("POST", url, json=payload) as resp:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
-                    if not line.startswith("data:"):
+                    if not line.strip():
                         continue
-                    raw_json = line[5:].strip()
-                    if not raw_json or raw_json == "[DONE]":
-                        continue
-                    data = json.loads(raw_json)
-                    delta = data.get("choices", [{}])[0].get("delta", {})
-                    token = delta.get("content") or ""
+                    data = json.loads(line)
+                    token = data.get("message", {}).get("content", "")
                     if not token:
                         continue
                     buffer += token
-                    sentences = _SENTENCE_BOUNDARY.split(buffer)
-                    for sentence in sentences[:-1]:
-                        s = sentence.strip()
-                        if s:
-                            emitted_any = True
-                            yield s
-                    buffer = sentences[-1]
+                    ready, buffer = _split_completed_sentences(buffer)
+                    for snt in ready:
+                        yield snt
+        if buffer.strip():
+            yield buffer.strip()
     except Exception as exc:
-        log.error("Groq SSE error", extra={"error": str(exc)})
-        if not emitted_any:
-            for s in _reflective_fallback(user_text, language, emotion):
-                yield s
-        return
-
-    if buffer.strip():
-        yield buffer.strip()
+        log.warning("Ollama stream exception", extra={"error": str(exc)})
 
 
-def _reflective_fallback(
+# ---------------------------------------------------------------------------
+# Smart Context-Aware Bilingual Fallback (Offline / Zero-Key Mode)
+# ---------------------------------------------------------------------------
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_HINGLISH_WORDS = re.compile(
+    r"\b(mujhe|mera|meri|mere|bahut|bohot|kya|kaise|kaisa|kyu|kyunki|nahi|nhi|haan|ha|"
+    r"yaar|bhai|dost|padhai|kaam|neend|udaas|ghabrahat|pareshan|thak|samajh|raha|rahi|hu|hoon|hai)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_reply_style(text: str, language: Language) -> str:
+    if _DEVANAGARI_RE.search(text):
+        return "hi_dev"
+    if _HINGLISH_WORDS.search(text):
+        return "hinglish"
+    return "hi_dev" if language == Language.HI else "en"
+
+
+def _smart_local_responder(
     user_text: str,
+    conversation_history: list[dict[str, str]],
     language: Language,
     emotion: EmotionResult,
 ) -> list[str]:
     """
-    Local non-API reflective fallback so the voice loop stays functional
-    during offline testing before API keys are configured.
+    Context-aware bilingual reasoning fallback when no cloud/Ollama LLM is active.
+    Inspects user topic, actionable intent, language style, and prior assistant turns.
     """
-    if language == Language.HI:
-        hi_map = {
+    lower = user_text.lower()
+    style = _detect_reply_style(user_text, language)
+    prior_assistant = " ".join(m["content"] for m in conversation_history if m.get("role") == "assistant")
+
+    # 1. Greetings & check-ins
+    if re.search(r"\b(hi|hello|hey|namaste|good morning|good evening|how are you|kaise ho)\b", lower) and len(lower.split()) <= 8:
+        if style == "hi_dev":
+            return [
+                "नमस्ते! मैं बिल्कुल ठीक हूँ और आपकी बात सुनने के लिए यहाँ हूँ।",
+                "आज आपका मन कैसा महसूस कर रहा है, और आप किस बारे में बात करना चाहेंगे?",
+            ]
+        if style == "hinglish":
+            return [
+                "Hey! Main bilkul yahin hoon aur aapki baat sunne ke liye ready hoon.",
+                "Aaj aap kaisa feel kar rahe hain, aur kis cheez ke baare mein baat karna chahenge?",
+            ]
+        return [
+            "Hi! I am right here with you and glad you checked in.",
+            "How is your mind feeling right now, and what is on top of your thoughts today?",
+        ]
+
+    # 2. Breathing / panic / instant calm down request
+    if re.search(r"\b(breath|breathing|calm down|panic|relax|ground|grounding|saans|shant)\b", lower):
+        if style == "hi_dev":
+            return [
+                "आइए अभी 4-7-8 ब्रीदिंग एक साथ करते हैं: 4 सेकंड नाक से गहरी सांस लें, 7 सेकंड रोकें, और 8 सेकंड धीरे-धीरे मुंह से छोड़ें।",
+                "तीन बार ऐसा करने के बाद बताइए, क्या आपके कंधों और सीने में थोड़ा हल्कापन लग रहा है?",
+            ]
+        if style == "hinglish":
+            return [
+                "Chaliye abhi 4-7-8 breathing karte hain: 4 seconds naak se gehri saans lein, 7 seconds hold karein, aur 8 seconds muh se dhire chhodein.",
+                "Yeh 3 baar repeat karne ke baad bataiye, ab body mein thoda halka lag raha hai?",
+            ]
+        return [
+            "Let's do one quick cycle of 4-7-8 breathing together: inhale slowly through your nose for 4 seconds, hold for 7 seconds, and exhale gently for 8 seconds.",
+            "If your thoughts are still racing, name 3 things you can see and 2 things you can touch right now—how does your chest feel after one slow breath?",
+        ]
+
+    # 3. Sleep / insomnia
+    if re.search(r"\b(sleep|insomnia|awake|night|tired|neend|sona|raat)\b", lower):
+        if style != "en":
+            return [
+                "Jab dimaag overthinking mode mein hota hai, tab neend aana mushkil ho jaata hai kyunki brain problem-solving band nahi kar paata.",
+                "Aaj raat sone se pehle ek paper par apni sabse badi chinta likhkar alag rakh dein—abhi kaun si ek baat aapki neend rok rahi hai?",
+            ]
+        return [
+            "When your nervous system stays on alert, sleep gets pushed away because your mind keeps trying to solve tomorrow tonight.",
+            "Try writing down the one unfinished thought on paper so your brain knows it can pause until morning—what thought keeps looping right now?",
+        ]
+
+    # 4. Exams / interviews / coding / study / career
+    if re.search(r"\b(exam|exams|interview|coding|test|study|marks|grade|college|job|career|padhai|result)\b", lower):
+        if style == "hi_dev":
+            return [
+                "परीक्षा या इंटरव्यू से पहले दबाव महसूस होना दिखाता है कि आप अपने लक्ष्य को लेकर सच में गंभीर हैं।",
+                "पूरी तैयारी एक साथ सोचने के बजाय अभी सिर्फ अगले एक छोटे कदम पर ध्यान दें—सबसे ज़्यादा डर किस हिस्से को लेकर लग रहा है?",
+            ]
+        if style == "hinglish":
+            return [
+                "Exam ya interview ka stress aana normal hai kyunki aap apne result ko seriously lete hain, lekin sara syllabus ya outcome ek saath mat dekhiye.",
+                "Abhi sirf agle 25 minute ka ek chhota step decide karein—is waqt sabse zyada tension kis topic ya sawal ko lekar ho rahi hai?",
+            ]
+        return [
+            "Pre-exam and interview nerves usually spike when you try to carry the entire outcome at once instead of just the next concrete step.",
+            "Break it down to the single next 20-minute block—which specific topic or moment tomorrow feels most intimidating right now?",
+        ]
+
+    # 5. Work / office / deadlines / burnout
+    if re.search(r"\b(work|office|boss|manager|deadline|workload|project|burnout|kaam)\b", lower):
+        if style != "en":
+            return [
+                "Lagatar deadlines aur kaam ke pressure mein rehne se dimaag thak jaata hai aur har chhoti baat bhi bhaari lagne lagti hai.",
+                "Agar aaj ke saare kaamon mein se sirf ek zaroori kaam chuna jaye aur baaki kal par rakhein, toh woh ek kaam kya hoga?",
+            ]
+        return [
+            "Constant workload and tight deadlines drain your mental battery until even small tasks feel like mountains.",
+            "If you gave yourself permission to protect just one boundary or tackle only the single highest-priority task today, what would that be?",
+        ]
+
+    # 6. Relationships / family / loneliness
+    if re.search(r"\b(family|parents|mom|dad|friend|relationship|breakup|partner|lonely|alone|ghar|dost|akela)\b", lower):
+        if style != "en":
+            return [
+                "Jab apne kareebi logon se baat samajh na aaye ya doori mehsoos ho, toh andar bahut akelapan aur dard lag sakta hai.",
+                "Is rishte ya baat mein aap saamne wale se sabse zyada kya samajh ya support chahte the?",
+            ]
+        return [
+            "Feeling unheard or disconnected from the people who matter most hurts deeply.",
+            "Beneath the frustration or sadness, what is the one thing you most wished they had understood about you?",
+        ]
+
+    # 7. Overthinking / procrastination / focus
+    if re.search(r"\b(overthink|overthinking|procrastinat|focus|concentrat|stuck|blank)\b", lower):
+        if style != "en":
+            return [
+                "Overthinking aur procrastination aksar aalas nahi balki failure ke dar ya pressure ka reaction hota hai.",
+                "Abhi sirf 5-minute rule try karein: bina perfection ke sirf 5 minute shuru karein—aapka dimaag kis dar ki wajah se atak raha hai?",
+            ]
+        return [
+            "Procrastination and overthinking are rarely laziness—they are usually your brain trying to protect you from overwhelm or fear of getting it wrong.",
+            "Shrink the starting line to a messy 5-minute draft—what specific worry is making it feel too heavy to begin?",
+        ]
+
+    # 8. Gratitude / positive closure
+    if re.search(r"\b(thank|thanks|shukriya|dhanyawad|helpful|better)\b", lower):
+        if style != "en":
+            return [
+                "Mujhe bahut khushi hui ki baat karke aapko thoda halka aur clear laga.",
+                "Jab bhi aapko phir se baat karni ho, bas orb par tap kijiye—main yahin hoon.",
+            ]
+        return [
+            "I am really glad taking a moment to talk helped bring a bit of clarity and relief.",
+            "Take good care of yourself today, and tap the orb anytime you want to reflect again.",
+        ]
+
+    # 9. General emotion-aware response (avoids repeating prior fallback text)
+    candidates = {
+        EmotionLabel.ANXIOUS: [
+            "It sounds like your mind is running ahead into 'what-if' scenarios right now.",
+            "Notice your shoulders and jaw for a second and let them drop—what is the main thought driving that worry right now?",
+        ],
+        EmotionLabel.SAD: [
+            "I can hear how heavy today has felt, and you don't have to rush past it.",
+            "What happened around the time that heaviness started building up?",
+        ],
+        EmotionLabel.FRUSTRATED: [
+            "It makes complete sense to feel frustrated when things feel unfair or out of your control.",
+            "If you put into one plain sentence what annoyed or hurt you most, what would it be?",
+        ],
+        EmotionLabel.OVERWHELMED: [
+            "Trying to carry everything simultaneously would wear anyone down.",
+            "Let's pull out just one thread instead of fixing everything tonight—which piece is shouting loudest right now?",
+        ],
+        EmotionLabel.CONFUSED: [
+            "Sitting in uncertainty is uncomfortable, especially when every option has a trade-off.",
+            "What do you already know for sure, even inside the confusion?",
+        ],
+        EmotionLabel.HAPPY: [
+            "It feels genuinely uplifting to hear that brightness in your voice.",
+            "What part of today do you want to hold onto most?",
+        ],
+        EmotionLabel.CALM: [
+            "You sound grounded and steady right now.",
+            "What helped you protect that calm space today?",
+        ],
+    }.get(
+        emotion.label,
+        [
+            "I am listening carefully—go ahead at your own pace.",
+            "What feels like the most important thing on your mind right now?",
+        ],
+    )
+
+    if style != "en":
+        hi_candidates = {
             EmotionLabel.ANXIOUS: [
-                "आपकी बात सुनकर लगता है कि इस वक्त मन में काफी बेचैनी और चिंता चल रही है।",
-                "इस समय सबसे ज़्यादा किस बात का डर या दबाव आपको परेशान कर रहा है?",
+                "Aisa lag raha hai ki aapka dimaag aage hone wali baaton ko lekar kaafi tension mein hai.",
+                "Is waqt sabse zyada kis ek baat ki chinta aapko ghere hue hai?",
             ],
             EmotionLabel.SAD: [
-                "यह सुनकर महसूस होता है कि आज आपका मन काफी भारी है।",
-                "क्या कोई खास पल या बात है जिसकी वजह से यह उदासी इतनी गहरी लग रही है?",
+                "Aapki baat se lagta hai ki aaj mann kaafi udaas aur bhaari hai.",
+                "Kya aap share karna chahenge ki aaj kis baat ne aapko sabse zyada hurt kiya?",
             ],
             EmotionLabel.FRUSTRATED: [
-                "ऐसा लगता है कि हाल की परिस्थितियों से आपको काफी झुंझलाहट और गुस्सा महसूस हो रहा है।",
-                "इस पूरी स्थिति में सबसे ज़्यादा किस चीज़ ने आपको आहत किया है?",
+                "Jab cheezein hamare hisaab se nahi chaltin ya koi samajhta nahi, toh gussa aana bilkul natural hai.",
+                "Is poori baat mein sabse zyada kis cheez ne aapko pareshan kiya?",
             ],
             EmotionLabel.OVERWHELMED: [
-                "एक साथ इतनी सारी ज़िम्मेदारियाँ संभालना वाकई बहुत थका देने वाला हो सकता है।",
-                "अगर आप इस बोझ में से सिर्फ एक बात चुनें, तो अभी सबसे भारी क्या लग रहा है?",
-            ],
-            EmotionLabel.CONFUSED: [
-                "जब कई विचार एक साथ चलते हैं, तो मन का उलझना बिल्कुल स्वाभाविक है।",
-                "इस उलझन के बीच कौन सी एक बात है जिस पर आप सबसे पहले स्पष्टता चाहते हैं?",
-            ],
-            EmotionLabel.HAPPY: [
-                "यह सुनकर अच्छा लगा कि आज आपके मन में सकारात्मकता और हल्कापन है।",
-                "इस खुशी या सुकून को खास बनाने में आज किस बात का सबसे बड़ा हिस्सा रहा?",
-            ],
-            EmotionLabel.CALM: [
-                "यह जानकर अच्छा लगा कि आप अभी थोड़ा शांत और स्थिर महसूस कर रहे हैं।",
-                "इस शांति को बनाए रखने में आज किस चीज़ ने आपकी मदद की?",
+                "Ek saath itna saara load lena kisi ko bhi thaka sakta hai.",
+                "Abhi sab kuch solve karne ke bajay sirf ek sabse zaroori cheez bataiye jo aapko sabse bhaari lag rahi hai.",
             ],
         }
-        return hi_map.get(
+        candidates = hi_candidates.get(
             emotion.label,
             [
-                "मैं आपकी बात ध्यान से सुन रहा हूँ और आप यहाँ खुलकर बोल सकते हैं।",
-                "अभी आपके मन में सबसे पहले कौन सा अहसास आ रहा है?",
+                "Main aapki baat poori dhyan se sun raha hoon, aap aaram se share kar sakte hain.",
+                "Is waqt aapke mann mein sabse pehle kaun sa vichar aa raha hai?",
             ],
         )
 
-    en_map = {
-        EmotionLabel.ANXIOUS: [
-            "It sounds like there is a lot of nervous energy sitting with you right now.",
-            "Which part of what is ahead feels heaviest on your mind at this moment?",
-        ],
-        EmotionLabel.SAD: [
-            "I hear how heavy and draining things have felt for you lately.",
-            "When did you first notice that sadness starting to settle in?",
-        ],
-        EmotionLabel.FRUSTRATED: [
-            "It makes sense that you feel worn down when things keep pushing against you like that.",
-            "What part of this situation feels most unfair or exhausting to you right now?",
-        ],
-        EmotionLabel.OVERWHELMED: [
-            "Carrying all of that pressure at the same time is genuinely exhausting.",
-            "If you set everything else down for a moment, which piece needs your attention first?",
-        ],
-        EmotionLabel.CONFUSED: [
-            "Feeling pulled in different directions makes it really hard to find your footing.",
-            "What feels like the biggest question sitting underneath all of that uncertainty?",
-        ],
-        EmotionLabel.HAPPY: [
-            "It is wonderful to hear a sense of brightness and relief in what you shared.",
-            "What about today brought out that feeling most strongly for you?",
-        ],
-        EmotionLabel.CALM: [
-            "It sounds like you have found a steadier breath right now.",
-            "What helped you arrive at this calmer space today?",
-        ],
-    }
-    return en_map.get(
-        emotion.label,
-        [
-            "I am right here listening with you, and there is no rush.",
-            "As you hear yourself say that out loud, what feeling stands out most clearly?",
-        ],
-    )
+    # Anti-repetition check against prior turns
+    if candidates[0] in prior_assistant:
+        return [
+            "Thank you for sharing more context—I am following along with what you are going through.",
+            "From everything you just described, what small shift or support would help you most in the next hour?",
+        ] if style == "en" else [
+            "Shukriya aur khulkar batane ke liye—main aapki baat samajh raha hoon.",
+            "Jo kuch aapne abhi share kiya, uske baad agle ek ghante mein aapko sabse zyada kis cheez se aaram milega?",
+        ]
+
+    return candidates

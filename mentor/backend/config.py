@@ -1,11 +1,10 @@
 ﻿"""
 Mentor — Centralised configuration.
-Uses pydantic-settings when installed, with an automatic fallback to
-pydantic.BaseModel + .env loader so the app works out-of-the-box.
+Supports live reloading when API keys are updated via the Setup UI.
 """
 from __future__ import annotations
-import os
 from functools import lru_cache
+import os
 from pathlib import Path
 
 from pydantic import Field
@@ -20,10 +19,13 @@ except ImportError:
     SettingsConfigDict = None  # type: ignore
     _HAS_PYDANTIC_SETTINGS = False
 
+ENV_FILE_PATH = Path(__file__).resolve().parent / ".env"
 
-def _load_dotenv_into_environ() -> None:
-    """Load key=value pairs from .env if present (without overriding existing env)."""
-    for candidate in [Path(".env"), Path(__file__).parent / ".env", Path(__file__).parent.parent / ".env"]:
+
+def _load_dotenv_into_environ(override: bool = False) -> None:
+    """Load key=value pairs from backend/.env (or workspace root .env)."""
+    candidates = [ENV_FILE_PATH, Path(".env"), Path(__file__).resolve().parent.parent / ".env"]
+    for candidate in candidates:
         if candidate.is_file():
             for raw_line in candidate.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
@@ -32,7 +34,10 @@ def _load_dotenv_into_environ() -> None:
                 k, v = line.split("=", 1)
                 key = k.strip()
                 val = v.strip().strip('"').strip("'")
-                os.environ.setdefault(key, val)
+                if override:
+                    os.environ[key] = val
+                else:
+                    os.environ.setdefault(key, val)
             break
 
 
@@ -63,26 +68,29 @@ def _env_float(key: str, default: float) -> float:
 class Settings(BaseSettings):
     if _HAS_PYDANTIC_SETTINGS:
         model_config = SettingsConfigDict(
-            env_file=".env",
+            env_file=str(ENV_FILE_PATH),
             env_file_encoding="utf-8",
             extra="ignore",
         )
 
     # App
     app_name: str = Field(default_factory=lambda: _env_str("APP_NAME", "Mentor"))
-    app_version: str = "1.0.0"
+    app_version: str = "1.1.0"
     debug: bool = Field(default_factory=lambda: _env_bool("DEBUG", False))
 
-    # API Keys
+    # Cloud & Local AI Keys / Endpoints
     groq_api_key: str = Field(default_factory=lambda: _env_str("GROQ_API_KEY", ""))
     gemini_api_key: str = Field(default_factory=lambda: _env_str("GEMINI_API_KEY", ""))
+    openai_api_key: str = Field(default_factory=lambda: _env_str("OPENAI_API_KEY", ""))
     deepgram_api_key: str = Field(default_factory=lambda: _env_str("DEEPGRAM_API_KEY", ""))
+    ollama_url: str = Field(default_factory=lambda: _env_str("OLLAMA_URL", "http://localhost:11434"))
+    ollama_model: str = Field(default_factory=lambda: _env_str("OLLAMA_MODEL", "llama3.2"))
 
     # Redis & Ephemeral Session Store
     redis_url: str = Field(default_factory=lambda: _env_str("REDIS_URL", "redis://localhost:6379/0"))
     session_ttl_seconds: int = Field(default_factory=lambda: _env_int("SESSION_TTL_SECONDS", 900))
 
-    # Database (Postgres in prod/Docker; SQLite fallback automatically if unreachable)
+    # Database
     database_url: str = Field(
         default_factory=lambda: _env_str(
             "DATABASE_URL", "postgresql+asyncpg://mentor:mentor@localhost:5432/mentor"
@@ -94,7 +102,7 @@ class Settings(BaseSettings):
         )
     )
 
-    # Emotion Classifier (local fine-tuned model -> HF xlm-roberta/distilroberta -> sklearn fallback)
+    # Emotion Classifier
     emotion_model_name: str = Field(
         default_factory=lambda: _env_str(
             "EMOTION_MODEL_NAME", "j-hartmann/emotion-english-distilroberta-base"
@@ -106,6 +114,7 @@ class Settings(BaseSettings):
             str(Path(__file__).resolve().parent.parent / "ml" / "models" / "emotion_v1"),
         )
     )
+    enable_hf_emotion: bool = Field(default_factory=lambda: _env_bool("ENABLE_HF_EMOTION", False))
     emotion_confidence_threshold: float = Field(
         default_factory=lambda: _env_float("EMOTION_CONFIDENCE_THRESHOLD", 0.4)
     )
@@ -123,7 +132,8 @@ class Settings(BaseSettings):
     groq_llm_model: str = Field(
         default_factory=lambda: _env_str("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")
     )
-    max_tokens: int = Field(default_factory=lambda: _env_int("MAX_TOKENS", 300))
+    openai_model: str = Field(default_factory=lambda: _env_str("OPENAI_MODEL", "gpt-4o-mini"))
+    max_tokens: int = Field(default_factory=lambda: _env_int("MAX_TOKENS", 350))
 
     # TTS
     tts_voice_english: str = Field(
@@ -143,15 +153,43 @@ class Settings(BaseSettings):
 
     # CORS
     allowed_origins: list[str] = Field(
-        default_factory=lambda: [
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://localhost:8000",
-            "http://127.0.0.1:8000",
-        ]
+        default_factory=lambda: ["*"]
     )
 
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def reload_settings() -> Settings:
+    """Reload settings from backend/.env after runtime configuration updates."""
+    _load_dotenv_into_environ(override=True)
+    get_settings.cache_clear()
+    return get_settings()
+
+
+def save_env_keys(updates: dict[str, str]) -> Settings:
+    """Persist API keys/provider settings into backend/.env and reload."""
+    existing_lines: list[str] = []
+    if ENV_FILE_PATH.is_file():
+        existing_lines = ENV_FILE_PATH.read_text(encoding="utf-8").splitlines()
+    elif (ENV_FILE_PATH.parent / ".env.example").is_file():
+        existing_lines = (ENV_FILE_PATH.parent / ".env.example").read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                new_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        new_lines.append(line)
+
+    for key, val in remaining.items():
+        new_lines.append(f"{key}={val}")
+
+    ENV_FILE_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return reload_settings()
