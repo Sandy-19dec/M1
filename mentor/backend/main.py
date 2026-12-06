@@ -61,7 +61,7 @@ from models.schemas import (
     WSMessageType,
 )
 from pipeline.emotion import classify_emotion
-from pipeline.llm import detect_active_llm_name, stream_response
+from pipeline.llm import detect_active_llm_name, extract_companion_rename_command, stream_response
 from pipeline.safety import HELPLINES, check_safety, get_crisis_response
 from pipeline.stt import has_valid_groq_stt, transcribe
 from pipeline.tts import synthesize_to_bytes
@@ -116,6 +116,7 @@ async def _process_text_turn(
     t_turn_start: float,
     voice_gender: VoiceGender = VoiceGender.FEMALE,
     chat_mode: ChatMode = ChatMode.FREE_TALK,
+    companion_name: str = "Maya",
 ) -> bool:
     """Execute Safety -> Emotion -> Streaming LLM -> Pipelined TTS for one turn."""
     safety = check_safety(user_text, language=language.value)
@@ -184,6 +185,7 @@ async def _process_text_turn(
                 emotion=emotion,
                 voice_gender=voice_gender,
                 chat_mode=chat_mode,
+                companion_name=companion_name,
             ):
                 if idx == 0:
                     timings["llm_ttft_ms"] = round((time.monotonic() - t_llm_start) * 1000, 2)
@@ -426,6 +428,8 @@ async def session_start(req: SessionStartRequest) -> SessionStartResponse:
         language=req.language.value,
         voice_gender=req.voice_gender.value,
         chat_mode=req.chat_mode.value,
+        female_name=req.female_name,
+        male_name=req.male_name,
         turn_count=0,
     )
     return SessionStartResponse(
@@ -434,6 +438,8 @@ async def session_start(req: SessionStartRequest) -> SessionStartResponse:
         language=req.language,
         voice_gender=req.voice_gender,
         chat_mode=req.chat_mode,
+        female_name=req.female_name,
+        male_name=req.male_name,
     )
 
 
@@ -495,6 +501,7 @@ async def rest_text_turn(req: TextTurnRequest) -> dict:
         emotion,
         voice_gender=req.voice_gender,
         chat_mode=req.chat_mode,
+        companion_name=req.companion_name or ("Maya" if req.voice_gender == VoiceGender.FEMALE else "Aarav"),
     ):
         if not parts:
             ttft_ms = round((time.monotonic() - t_llm) * 1000, 2)
@@ -531,17 +538,75 @@ async def voice_websocket(
     language: str = "en",
     voice_gender: str = "female",
     chat_mode: str = "free_talk",
+    female_name: str = "Maya",
+    male_name: str = "Aarav",
 ) -> None:
     await websocket.accept()
     lang = Language.HI if language == "hi" else Language.EN
     gender = VoiceGender.MALE if voice_gender == "male" else VoiceGender.FEMALE
     mode = ChatMode.SUPPORT if chat_mode == "support" else ChatMode.FREE_TALK
+    female_nm = (female_name or "Maya").strip()[:24]
+    male_nm = (male_name or "Aarav").strip()[:24]
     anon_hash = hash_session_id(session_id)
     await create_session_record(anon_session_hash=anon_hash, language=lang.value)
 
     audio_buffer = bytearray()
     turn_count = 0
     finalized = False
+
+    def _active_name() -> str:
+        return female_nm if gender == VoiceGender.FEMALE else male_nm
+
+    async def _handle_rename_if_present(user_text: str, stt_ms: float, t_turn_start: float) -> bool:
+        nonlocal gender, female_nm, male_nm
+        cmd = extract_companion_rename_command(user_text)
+        if not cmd:
+            return False
+        new_name, target_gender = cmd
+        if target_gender == "female":
+            gender = VoiceGender.FEMALE
+            female_nm = new_name
+        elif target_gender == "male":
+            gender = VoiceGender.MALE
+            male_nm = new_name
+        else:
+            if gender == VoiceGender.FEMALE:
+                female_nm = new_name
+            else:
+                male_nm = new_name
+
+        await set_meta(session_id, voice_gender=gender.value, female_name=female_nm, male_name=male_nm)
+        await _send_json(websocket, WSMessageType.PERSONA_UPDATED, {
+            "voice_gender": gender.value,
+            "female_name": female_nm,
+            "male_name": male_nm,
+            "active_name": _active_name(),
+        })
+        if lang == Language.HI:
+            reply = f"Bilkul! Aaj se mera naam {new_name} hai. Bataiye, hum kis baare mein baat karein?"
+        else:
+            reply = f"Love that name! From now on, you can call me {new_name}. What would you like to talk about?"
+
+        await _send_json(websocket, WSMessageType.AGENT_TEXT, {"text": reply})
+        t_tts = time.monotonic()
+        audio_bytes = await synthesize_to_bytes(reply, lang, gender)
+        tts_ms = round((time.monotonic() - t_tts) * 1000, 2)
+        if audio_bytes:
+            await websocket.send_bytes(audio_bytes)
+        total_ms = round((time.monotonic() - t_turn_start) * 1000, 2)
+        await _send_json(websocket, WSMessageType.LATENCY, LatencyMetrics(
+            stt_ms=round(stt_ms, 2),
+            safety_ms=0.0,
+            emotion_ms=0.0,
+            llm_ttft_ms=0.0,
+            tts_first_ms=tts_ms,
+            e2e_first_audio_ms=total_ms,
+            total_ms=total_ms,
+        ).model_dump())
+        await _send_json(websocket, WSMessageType.TTS_DONE, {"crisis": False})
+        await append_history(session_id, "user", scrub_pii(user_text))
+        await append_history(session_id, "assistant", reply)
+        return True
 
     async def _finalize() -> None:
         nonlocal finalized
@@ -590,7 +655,17 @@ async def voice_websocket(
                     gender = VoiceGender.MALE if payload["voice_gender"] == "male" else VoiceGender.FEMALE
                 if "chat_mode" in payload:
                     mode = ChatMode.SUPPORT if payload["chat_mode"] == "support" else ChatMode.FREE_TALK
-                await set_meta(session_id, voice_gender=gender.value, chat_mode=mode.value)
+                if payload.get("female_name"):
+                    female_nm = str(payload["female_name"]).strip()[:24]
+                if payload.get("male_name"):
+                    male_nm = str(payload["male_name"]).strip()[:24]
+                await set_meta(
+                    session_id,
+                    voice_gender=gender.value,
+                    chat_mode=mode.value,
+                    female_name=female_nm,
+                    male_name=male_nm,
+                )
                 continue
 
             if msg_type == WSMessageType.SESSION_END.value:
@@ -604,22 +679,26 @@ async def voice_websocket(
                     continue
                 t_turn = time.monotonic()
                 turn_count += 1
+                stt_ms = float(payload.get("stt_ms", 0.0))
                 await set_meta(session_id, turn_count=turn_count, language=lang.value)
                 await _send_json(websocket, WSMessageType.TRANSCRIPT, {
                     "text": scrub_pii(user_text),
                     "language": lang.value,
-                    "duration_ms": float(payload.get("stt_ms", 0.0)),
+                    "duration_ms": stt_ms,
                 })
+                if await _handle_rename_if_present(user_text, stt_ms, t_turn):
+                    continue
                 await _process_text_turn(
                     ws=websocket,
                     session_id=session_id,
                     anon_hash=anon_hash,
                     user_text=user_text,
                     language=lang,
-                    stt_ms=float(payload.get("stt_ms", 0.0)),
+                    stt_ms=stt_ms,
                     t_turn_start=t_turn,
                     voice_gender=gender,
                     chat_mode=mode,
+                    companion_name=_active_name(),
                 )
                 continue
 
@@ -646,6 +725,8 @@ async def voice_websocket(
                     "language": stt_result.language_detected,
                     "duration_ms": stt_result.duration_ms,
                 })
+                if await _handle_rename_if_present(user_text, stt_result.duration_ms, t_turn):
+                    continue
                 await _process_text_turn(
                     ws=websocket,
                     session_id=session_id,
@@ -656,6 +737,7 @@ async def voice_websocket(
                     t_turn_start=t_turn,
                     voice_gender=gender,
                     chat_mode=mode,
+                    companion_name=_active_name(),
                 )
 
     except WebSocketDisconnect:

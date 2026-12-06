@@ -35,6 +35,7 @@ export interface WsHookReturn {
   transcript: string
   agentText: string
   currentEmotion: EmotionUpdate | null
+  personaUpdate: { voice_gender: 'female' | 'male'; female_name: string; male_name: string } | null
   latency: LatencyMetrics | null
   isCrisis: boolean
   helplines: HelplineInfo[]
@@ -59,6 +60,11 @@ export function useWebSocket(): WsHookReturn {
   const [transcript, setTranscript] = useState('')
   const [agentText, setAgentText] = useState('')
   const [currentEmotion, setCurrentEmotion] = useState<EmotionUpdate | null>(null)
+  const [personaUpdate, setPersonaUpdate] = useState<{
+    voice_gender: 'female' | 'male'
+    female_name: string
+    male_name: string
+  } | null>(null)
   const [latency, setLatency] = useState<LatencyMetrics | null>(null)
   const [isCrisis, setIsCrisis] = useState(false)
   const [helplines, setHelplines] = useState<HelplineInfo[]>([])
@@ -144,6 +150,13 @@ export function useWebSocket(): WsHookReturn {
             break
           case 'agent_text':
             setAgentText(msg.payload.text ?? '')
+            break
+          case 'persona_updated':
+            setPersonaUpdate({
+              voice_gender: msg.payload.voice_gender === 'male' ? 'male' : 'female',
+              female_name: msg.payload.female_name ?? 'Maya',
+              male_name: msg.payload.male_name ?? 'Aarav',
+            })
             break
           case 'crisis':
             crisisRef.current = true
@@ -260,6 +273,7 @@ export function useWebSocket(): WsHookReturn {
     transcript,
     agentText,
     currentEmotion,
+    personaUpdate,
     latency,
     isCrisis,
     helplines,

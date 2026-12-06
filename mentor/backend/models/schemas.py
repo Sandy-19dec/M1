@@ -47,6 +47,7 @@ class WSMessageType(str, Enum):
     CRISIS = "crisis"
     AGENT_CHUNK = "agent_chunk"
     AGENT_TEXT = "agent_text"
+    PERSONA_UPDATED = "persona_updated"
     TTS_AUDIO = "tts_audio"
     TTS_DONE = "tts_done"
     LATENCY = "latency"
@@ -58,6 +59,8 @@ class SessionStartRequest(BaseModel):
     language: Language = Language.EN
     voice_gender: VoiceGender = VoiceGender.FEMALE
     chat_mode: ChatMode = ChatMode.FREE_TALK
+    female_name: str = "Maya"
+    male_name: str = "Aarav"
     raw_identity: str | None = None
     hashed_identity: str | None = None
 
@@ -68,6 +71,8 @@ class SessionStartResponse(BaseModel):
     language: Language
     voice_gender: VoiceGender = VoiceGender.FEMALE
     chat_mode: ChatMode = ChatMode.FREE_TALK
+    female_name: str = "Maya"
+    male_name: str = "Aarav"
 
 
 class TextTurnRequest(BaseModel):
@@ -76,6 +81,7 @@ class TextTurnRequest(BaseModel):
     language: Language = Language.EN
     voice_gender: VoiceGender = VoiceGender.FEMALE
     chat_mode: ChatMode = ChatMode.FREE_TALK
+    companion_name: str | None = None
 
 
 class FeedbackRequest(BaseModel):

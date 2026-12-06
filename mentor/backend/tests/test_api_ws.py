@@ -101,7 +101,8 @@ class TestApiAndWebSocket(unittest.TestCase):
                 "voice_gender": "female",
                 "chat_mode": "free_talk",
             }).json()
-            self.assertIn("mentor", r_intro["response"].lower())
+            self.assertIn("maya", r_intro["response"].lower())
+            self.assertIn("voice companion", r_intro["response"].lower())
 
     def test_tls_cert_and_qr_generation(self) -> None:
         import ssl
@@ -148,6 +149,44 @@ class TestApiAndWebSocket(unittest.TestCase):
                     self.assertEqual(seen["emotion"]["label"], "anxious")
                     self.assertIn("agent_text", seen)
                     self.assertIn("latency", seen)
+
+                    # Voice rename command: rename Her -> Priya, then rename Him -> Kabir
+                    ws.send_text(json.dumps({
+                        "type": "text_input",
+                        "payload": {"text": "From now on name her Priya"},
+                    }))
+                    persona_evt = None
+                    rename_reply = ""
+                    while True:
+                        msg = ws.receive()
+                        if "text" in msg:
+                            env = json.loads(msg["text"])
+                            if env["type"] == "persona_updated":
+                                persona_evt = env["payload"]
+                            if env["type"] == "agent_text":
+                                rename_reply = env["payload"]["text"]
+                            if env["type"] == "tts_done":
+                                break
+                    self.assertIsNotNone(persona_evt)
+                    self.assertEqual(persona_evt["female_name"], "Priya")
+                    self.assertIn("Priya", rename_reply)
+
+                    ws.send_text(json.dumps({
+                        "type": "text_input",
+                        "payload": {"text": "Name him Kabir"},
+                    }))
+                    him_evt = None
+                    while True:
+                        msg = ws.receive()
+                        if "text" in msg:
+                            env = json.loads(msg["text"])
+                            if env["type"] == "persona_updated":
+                                him_evt = env["payload"]
+                            if env["type"] == "tts_done":
+                                break
+                    self.assertIsNotNone(him_evt)
+                    self.assertEqual(him_evt["voice_gender"], "male")
+                    self.assertEqual(him_evt["male_name"], "Kabir")
 
                     ws.send_text(json.dumps({
                         "type": "text_input",

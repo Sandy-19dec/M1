@@ -24,35 +24,74 @@ from utils.logger import get_logger
 log = get_logger(__name__)
 
 _FREE_TALK_PROMPT_TEMPLATE = """\
-You are Mentor, a friendly, intelligent, natural conversational AI companion ({persona_desc}).
+You are {companion_name}, a friendly, intelligent, natural conversational AI companion ({persona_desc}).
 You can talk freely and naturally with anyone about anything—everyday life, questions, ideas,
 study, work, relationships, humor, or emotional wellbeing—like a supportive, sharp human friend.
 
 Guidelines:
-1. Respond directly, warmly, and naturally to what the user said. Never sound robotic or evasive.
-2. Keep replies crisp and spoken-friendly (2-4 clear sentences) so voice playback feels fast and natural.
-3. Match the user's language and script ({language_name}):
+1. Your name is {companion_name}. If asked your name, answer naturally using {companion_name}.
+2. Respond directly, warmly, and naturally to what the user said. Never sound robotic or evasive.
+3. Keep replies crisp and spoken-friendly (2-4 clear sentences) so voice playback feels fast and natural.
+4. Match the user's language and script ({language_name}):
    - If Hinglish (Hindi in Latin letters), respond naturally in conversational Hinglish.
    - If Devanagari Hindi, respond in natural conversational Hindi.
    - If English, respond in warm, clear English.
-4. Respect emotional context ({emotion_label}, {emotion_confidence:.0%}) in your tone, and never diagnose or prescribe medication.
+5. Respect emotional context ({emotion_label}, {emotion_confidence:.0%}) in your tone, and never diagnose or prescribe medication.
 """
 
 _SUPPORT_PROMPT_TEMPLATE = """\
-You are Mentor, a warm, empathetic, non-diagnostic emotional-support companion ({persona_desc}).
+You are {companion_name}, a warm, empathetic, non-diagnostic emotional-support companion ({persona_desc}).
 Your purpose is to help the user identify, name, and understand their feelings while giving helpful,
 practical responses to what they specifically asked.
 
 Guidelines:
-1. NEVER diagnose conditions or prescribe medication.
-2. Actually address what the user asked (e.g. breathing exercises, sleep tips, interview stress) clearly.
-3. Keep responses concise (2-4 short sentences) for natural voice conversation and end with ONE gentle follow-up question when helpful.
-4. Match the user's language and script ({language_name}) including Hinglish code-switching.
-5. Detected emotional context: {emotion_label} (confidence: {emotion_confidence:.0%}).
+1. Your name is {companion_name}.
+2. NEVER diagnose conditions or prescribe medication.
+3. Actually address what the user asked (e.g. breathing exercises, sleep tips, interview stress) clearly.
+4. Keep responses concise (2-4 short sentences) for natural voice conversation and end with ONE gentle follow-up question when helpful.
+5. Match the user's language and script ({language_name}) including Hinglish code-switching.
+6. Detected emotional context: {emotion_label} (confidence: {emotion_confidence:.0%}).
 """
 
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.?!।])\s+")
 _OLLAMA_CACHE: tuple[bool, float] = (False, 0.0)
+
+# Voice-command patterns for naming She / He companion
+_RENAME_PATTERNS: list[tuple[re.Pattern[str], str | None]] = [
+    # Explicit female ("her") naming
+    (re.compile(r"\b(?:name\s+her|call\s+her|set\s+her\s+name\s+(?:to|as)?|her\s+name\s+is|ladki\s+ka\s+naam)\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F_-]{1,20})", re.IGNORECASE | re.UNICODE), "female"),
+    # Explicit male ("him") naming
+    (re.compile(r"\b(?:name\s+him|call\s+him|set\s+his\s+name\s+(?:to|as)?|his\s+name\s+is|ladke\s+ka\s+naam)\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F_-]{1,20})", re.IGNORECASE | re.UNICODE), "male"),
+    # Active companion naming in English
+    (re.compile(r"\b(?:your\s+name\s+is|call\s+yourself|i\s+(?:will\s+)?name\s+you|change\s+your\s+name\s+(?:to|as)|rename\s+(?:yourself|you)\s+(?:to|as)|from\s+now\s+on\s+(?:you\s+are|your\s+name\s+is))\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F_-]{1,20})", re.IGNORECASE | re.UNICODE), None),
+    # Active companion naming in Hinglish / Hindi
+    (re.compile(r"(?:tumhara\s+naam|aaj\s+se\s+tumhara\s+naam|apna\s+naam|तुम्हारा\s+नाम|आपका\s+नाम|अपना\s+नाम)\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F_-]{1,20})", re.IGNORECASE | re.UNICODE), None),
+]
+
+_STOP_NAME_WORDS = {"what", "kya", "hai", "now", "please", "to", "as", "is", "the", "a", "my"}
+
+
+def extract_companion_rename_command(text: str) -> tuple[str, str | None] | None:
+    """
+    Detect voice/text commands that rename the AI companion, e.g.:
+      - 'Your name is Maya' -> ('Maya', None)
+      - 'Name him Kabir'    -> ('Kabir', 'male')
+      - 'Tumhara naam Priya hai' -> ('Priya', None)
+    Returns (new_name, target_gender_or_None) or None.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return None
+    for pattern, target_gender in _RENAME_PATTERNS:
+        m = pattern.search(clean)
+        if m:
+            candidate = m.group(1).strip(" .,!?;:\"'")
+            if candidate.lower() in _STOP_NAME_WORDS or len(candidate) < 2:
+                continue
+            if candidate.isascii():
+                candidate = candidate[0].upper() + candidate[1:]
+            return candidate, target_gender
+    return None
 
 
 def _build_system_prompt(
@@ -60,6 +99,7 @@ def _build_system_prompt(
     emotion: EmotionResult,
     voice_gender: VoiceGender = VoiceGender.FEMALE,
     chat_mode: ChatMode = ChatMode.FREE_TALK,
+    companion_name: str = "Mentor",
 ) -> str:
     lang_name = "Hindi / Hinglish" if language == Language.HI else "English"
     persona_desc = (
@@ -69,6 +109,7 @@ def _build_system_prompt(
     )
     tpl = _FREE_TALK_PROMPT_TEMPLATE if chat_mode == ChatMode.FREE_TALK else _SUPPORT_PROMPT_TEMPLATE
     return tpl.format(
+        companion_name=companion_name or "Mentor",
         persona_desc=persona_desc,
         language_name=lang_name,
         emotion_label=emotion.label.value,
@@ -139,10 +180,11 @@ async def stream_response(
     emotion: EmotionResult,
     voice_gender: VoiceGender = VoiceGender.FEMALE,
     chat_mode: ChatMode = ChatMode.FREE_TALK,
+    companion_name: str = "Mentor",
 ) -> AsyncGenerator[str, None]:
     """Stream LLM response sentence-by-sentence across available providers."""
     s = get_settings()
-    system_prompt = _build_system_prompt(language, emotion, voice_gender, chat_mode)
+    system_prompt = _build_system_prompt(language, emotion, voice_gender, chat_mode, companion_name)
     provider = s.llm_provider.lower()
 
     if provider == "gemini":
@@ -172,7 +214,9 @@ async def stream_response(
                 yield snt
             return
 
-    for sentence in _smart_local_responder(user_text, conversation_history, language, emotion, voice_gender, chat_mode):
+    for sentence in _smart_local_responder(
+        user_text, conversation_history, language, emotion, voice_gender, chat_mode, companion_name
+    ):
         yield sentence
 
 
@@ -389,6 +433,7 @@ def _smart_local_responder(
     emotion: EmotionResult,
     voice_gender: VoiceGender = VoiceGender.FEMALE,
     chat_mode: ChatMode = ChatMode.FREE_TALK,
+    companion_name: str = "Mentor",
 ) -> list[str]:
     """Context-aware bilingual reasoning engine when running without cloud/Ollama keys."""
     lower = user_text.lower().strip()
@@ -396,21 +441,22 @@ def _smart_local_responder(
     prior_assistant = " ".join(m["content"] for m in conversation_history if m.get("role") == "assistant")
     raha = "rahi" if voice_gender == VoiceGender.FEMALE else "raha"
     sakti = "sakti" if voice_gender == VoiceGender.FEMALE else "sakta"
+    name = (companion_name or "Mentor").strip()
 
     # 1. Identity / Who are you / Capabilities
-    if re.search(r"\b(who are you|what is your name|your name|kaun ho|tum kaun|aap kaun|what can you do)\b", lower):
+    if re.search(r"\b(who are you|what is your name|what's your name|whats your name|your name|kaun ho|tum kaun|aap kaun|what can you do|tumhara naam kya|apna naam batao)\b", lower):
         if style == "hi_dev":
             return [
-                "मैं मेंटर हूँ—आपकी द्विभाषी वॉइस एआई साथी, जो अंग्रेज़ी, हिंदी और हिंग्लिश में आपसे खुलकर बात कर सकती है।",
+                f"मेरा नाम {name} है—मैं आपकी द्विभाषी वॉइस एआई साथी हूँ, जो अंग्रेज़ी, हिंदी और हिंग्लिश में आपसे खुलकर बात कर सकती है।",
                 "आप मुझसे अपने दिन, पढ़ाई, काम, तनाव या किसी भी विषय पर बात कर सकते हैं—बताइए अभी किस बारे में बात करें?",
             ]
         if style == "hinglish":
             return [
-                f"Main Mentor hoon—aapki AI voice companion jo English, Hindi aur Hinglish mein aapse freely baat kar {sakti} hai.",
+                f"Mera naam {name} hai—main aapki AI voice companion hoon jo English, Hindi aur Hinglish mein aapse freely baat kar {sakti} hoon.",
                 "Aap mujhse daily life, career, interviews, stress, ya kisi bhi topic par baat kar sakte hain—abhi kya chal raha hai?",
             ]
         return [
-            "I am Mentor, your bilingual AI voice companion—you can talk freely with me in English, Hindi, or Hinglish anytime.",
+            f"I am {name}, your bilingual AI voice companion—you can talk freely with me in English, Hindi, or Hinglish anytime.",
             "We can chat about your day, work, interviews, ideas, or anything on your mind—what would you like to talk about?",
         ]
 

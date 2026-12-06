@@ -19,12 +19,14 @@ export interface FeedbackRequest {
 export async function startSession(
   language: 'en' | 'hi' = 'en',
   voice_gender: 'female' | 'male' = 'female',
-  chat_mode: 'free_talk' | 'support' = 'free_talk'
+  chat_mode: 'free_talk' | 'support' = 'free_talk',
+  female_name = 'Maya',
+  male_name = 'Aarav'
 ): Promise<SessionStartResponse> {
   const response = await fetch(`${BACKEND_URL}/api/session/start`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ language, voice_gender, chat_mode }),
+    body: JSON.stringify({ language, voice_gender, chat_mode, female_name, male_name }),
   })
   if (!response.ok) {
     throw new Error(`Session start failed: ${response.status}`)
@@ -52,7 +54,16 @@ export function buildWsUrl(
   sessionId: string,
   language: 'en' | 'hi',
   voiceGender: 'female' | 'male' = 'female',
-  chatMode: 'free_talk' | 'support' = 'free_talk'
+  chatMode: 'free_talk' | 'support' = 'free_talk',
+  femaleName = 'Maya',
+  maleName = 'Aarav'
 ): string {
-  return `${WS_URL}/ws/${sessionId}?language=${language}&voice_gender=${voiceGender}&chat_mode=${chatMode}`
+  const qs = new URLSearchParams({
+    language,
+    voice_gender: voiceGender,
+    chat_mode: chatMode,
+    female_name: femaleName,
+    male_name: maleName,
+  })
+  return `${WS_URL}/ws/${sessionId}?${qs.toString()}`
 }

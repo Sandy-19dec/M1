@@ -39,6 +39,8 @@ const GUIDED_ROUTINES = [
 export default function MentorPage() {
   const [language, setLanguage] = useState<Language>('en')
   const [voiceGender, setVoiceGender] = useState<'female' | 'male'>('female')
+  const [femaleName, setFemaleName] = useState('Maya')
+  const [maleName, setMaleName] = useState('Aarav')
   const [chatMode, setChatMode] = useState<'free_talk' | 'support'>('free_talk')
   const [autoLoop, setAutoLoop] = useState(true)
   const [sessionId, setSessionId] = useState<string | null>(null)
@@ -48,6 +50,14 @@ export default function MentorPage() {
 
   const ws = useWebSocket()
   const audio = useAudioCapture()
+
+  useEffect(() => {
+    if (ws.personaUpdate) {
+      setVoiceGender(ws.personaUpdate.voice_gender)
+      setFemaleName(ws.personaUpdate.female_name)
+      setMaleName(ws.personaUpdate.male_name)
+    }
+  }, [ws.personaUpdate])
 
   useEffect(() => {
     if (ws.isCrisis) {
@@ -88,11 +98,11 @@ export default function MentorPage() {
   const ensureSessionConnected = useCallback(async (): Promise<string> => {
     if (sessionId && ws.isConnected) return sessionId
     setShowFeedback(false)
-    const session = await startSession(language, voiceGender, chatMode)
+    const session = await startSession(language, voiceGender, chatMode, femaleName, maleName)
     setSessionId(session.session_id)
-    await ws.connect(buildWsUrl(session.session_id, language, voiceGender, chatMode))
+    await ws.connect(buildWsUrl(session.session_id, language, voiceGender, chatMode, femaleName, maleName))
     return session.session_id
-  }, [sessionId, language, voiceGender, chatMode, ws])
+  }, [sessionId, language, voiceGender, chatMode, femaleName, maleName, ws])
 
   const handleOrbClick = useCallback(async () => {
     await ensureSessionConnected()
@@ -167,7 +177,9 @@ export default function MentorPage() {
 
       <header className="relative z-10 w-full max-w-4xl flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-semibold text-mentor-text tracking-tight">Mentor</h1>
+          <h1 className="text-xl sm:text-2xl font-semibold text-mentor-text tracking-tight">
+            Mentor · {voiceGender === 'female' ? femaleName : maleName}
+          </h1>
           <p className="text-mentor-muted text-xs">Laptop &amp; Mobile Emotion-Aware Voice Companion</p>
         </div>
 
@@ -206,7 +218,7 @@ export default function MentorPage() {
                     : 'text-mentor-muted hover:text-mentor-text'
                 }`}
               >
-                {g === 'female' ? 'She' : 'He'}
+                {g === 'female' ? `She · ${femaleName}` : `He · ${maleName}`}
               </button>
             ))}
           </div>

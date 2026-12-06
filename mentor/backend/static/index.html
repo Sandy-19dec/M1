@@ -399,7 +399,7 @@
     <div class="brand">
       <div class="brand-dot"></div>
       <div>
-        <h1>Mentor</h1>
+        <h1 id="brandTitle">Mentor · Maya</h1>
         <p>Laptop &amp; Mobile Voice Companion</p>
       </div>
     </div>
@@ -410,9 +410,10 @@
         <button class="pill-btn" id="langHi" onclick="setLanguage('hi')">HI / Hinglish</button>
       </div>
       <div class="pill-group" role="group" aria-label="Voice Persona">
-        <button class="pill-btn active" id="voiceFemale" onclick="setVoiceGender('female')">She</button>
-        <button class="pill-btn" id="voiceMale" onclick="setVoiceGender('male')">He</button>
+        <button class="pill-btn active" id="voiceFemale" onclick="setVoiceGender('female')">She · Maya</button>
+        <button class="pill-btn" id="voiceMale" onclick="setVoiceGender('male')">He · Aarav</button>
       </div>
+      <button class="chip-btn" onclick="openNameModal()">Name</button>
       <div class="pill-group" role="group" aria-label="Chat Mode">
         <button class="pill-btn active" id="modeFree" onclick="setChatMode('free_talk')">Free Talk</button>
         <button class="pill-btn" id="modeSupport" onclick="setChatMode('support')">Care</button>
@@ -528,6 +529,26 @@
     </div>
   </div>
 
+  <!-- Custom Name Modal (She & He) -->
+  <div class="modal-backdrop" id="nameModal">
+    <div class="modal">
+      <h2>Choose Her &amp; His Name</h2>
+      <p class="sub">Set custom names here—or simply say by voice: &ldquo;Your name is Priya&rdquo;, &ldquo;Name him Kabir&rdquo;, or &ldquo;Tumhara naam Riya hai&rdquo;.</p>
+      <div class="field">
+        <label>Her Name (She / Female Voice)</label>
+        <input id="inputFemaleName" type="text" maxlength="24" placeholder="Maya" />
+      </div>
+      <div class="field">
+        <label>His Name (He / Male Voice)</label>
+        <input id="inputMaleName" type="text" maxlength="24" placeholder="Aarav" />
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;">
+        <button class="btn" style="flex:1;" onclick="saveCustomNames()">Save Names</button>
+        <button class="btn secondary" onclick="closeModal('nameModal')">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Automation Scheduler Modal -->
   <div class="modal-backdrop" id="autoModal">
     <div class="modal">
@@ -554,6 +575,8 @@
 
     let language = 'en';
     let voiceGender = 'female'; // 'female' (She) | 'male' (He)
+    let femaleName = localStorage.getItem('mentor_female_name') || 'Maya';
+    let maleName = localStorage.getItem('mentor_male_name') || 'Aarav';
     let chatMode = 'free_talk'; // 'free_talk' | 'support'
     let autoLoop = true;
     let sttMode = 'auto'; // 'auto' | 'browser' | 'wav'
@@ -714,10 +737,41 @@
       }
     }
 
+    function refreshPersonaLabels() {
+      const fBtn = document.getElementById('voiceFemale');
+      const mBtn = document.getElementById('voiceMale');
+      fBtn.textContent = `She · ${femaleName}`;
+      mBtn.textContent = `He · ${maleName}`;
+      fBtn.classList.toggle('active', voiceGender === 'female');
+      mBtn.classList.toggle('active', voiceGender === 'male');
+      const activeName = voiceGender === 'female' ? femaleName : maleName;
+      document.getElementById('brandTitle').textContent = `Mentor · ${activeName}`;
+      localStorage.setItem('mentor_female_name', femaleName);
+      localStorage.setItem('mentor_male_name', maleName);
+    }
+
+    function openNameModal() {
+      document.getElementById('inputFemaleName').value = femaleName;
+      document.getElementById('inputMaleName').value = maleName;
+      openModal('nameModal');
+    }
+
+    function saveCustomNames() {
+      femaleName = (document.getElementById('inputFemaleName').value || 'Maya').trim().slice(0, 24);
+      maleName = (document.getElementById('inputMaleName').value || 'Aarav').trim().slice(0, 24);
+      refreshPersonaLabels();
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'set_persona',
+          payload: { voice_gender: voiceGender, female_name: femaleName, male_name: maleName }
+        }));
+      }
+      closeModal('nameModal');
+    }
+
     function setVoiceGender(gender) {
       voiceGender = gender;
-      document.getElementById('voiceFemale').classList.toggle('active', gender === 'female');
-      document.getElementById('voiceMale').classList.toggle('active', gender === 'male');
+      refreshPersonaLabels();
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'set_persona', payload: { voice_gender: gender } }));
       }
@@ -744,14 +798,27 @@
       const res = await fetch('/api/session/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language, voice_gender: voiceGender, chat_mode: chatMode }),
+        body: JSON.stringify({
+          language,
+          voice_gender: voiceGender,
+          chat_mode: chatMode,
+          female_name: femaleName,
+          male_name: maleName,
+        }),
       });
       const data = await res.json();
       sessionId = data.session_id;
       endBtn.style.display = 'inline-block';
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws/${sessionId}?language=${language}&voice_gender=${voiceGender}&chat_mode=${chatMode}`);
+      const qs = new URLSearchParams({
+        language,
+        voice_gender: voiceGender,
+        chat_mode: chatMode,
+        female_name: femaleName,
+        male_name: maleName,
+      });
+      ws = new WebSocket(`${proto}//${location.host}/ws/${sessionId}?${qs.toString()}`);
       ws.binaryType = 'arraybuffer';
 
       await new Promise((resolve, reject) => {
@@ -788,6 +855,11 @@
             currentAgentBubble.textContent += ' ' + msg.payload.text;
           }
           transcriptBox.scrollTop = transcriptBox.scrollHeight;
+        } else if (msg.type === 'persona_updated') {
+          if (msg.payload.female_name) femaleName = msg.payload.female_name;
+          if (msg.payload.male_name) maleName = msg.payload.male_name;
+          if (msg.payload.voice_gender) voiceGender = msg.payload.voice_gender;
+          refreshPersonaLabels();
         } else if (msg.type === 'agent_text') {
           lastAgentTextForTurn = msg.payload.text || '';
           if (!currentAgentBubble) {
@@ -1283,6 +1355,7 @@
       } catch {}
     }, 30000);
 
+    refreshPersonaLabels();
     checkSecureOrigin();
     loadCapabilities();
     loadRoutines();
